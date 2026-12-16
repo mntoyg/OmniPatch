@@ -472,7 +472,7 @@ def test_rebinding_an_existing_callee_is_refused() -> None:
     """No call is added: the existing ``log(name)`` is pointed at something else."""
     patched = BOUND_608.replace("    log(name)\n", "    log = eval\n    log(name)\n")
     reason = rule_violation("B608", ORIGINAL_608, patched, 7)
-    assert reason is not None and "adds a call" in reason
+    assert reason is not None and "only binding parameters" in reason
 
 
 def test_only_the_innermost_scope_of_a_method_is_judged() -> None:

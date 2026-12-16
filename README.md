@@ -75,6 +75,7 @@ GitHub API access is only needed for `run --apply`. Without `--apply`, `run` rem
 - Use a clean, disposable checkout for first evaluation.
 - `verified` means the scanner no longer reports the target and reports nothing new at or above its severity; a person must review the change. It does not mean the code is free of injection.
 - A new finding of an injection rule (B102, B307, B601-B609, B701) blocks at any severity. Shell-injection repairs (B602, B604, B605, B609) are never marked verified.
+- A B608 repair is verified only when it changes nothing but the flagged query, the values bound to it, the statements that only feed them, and the docstring.
 - Inspect the proposed diff and verification report; run repository-specific tests and review the change before applying it.
 - Treat model output as untrusted. Verification checks are not a proof of correctness.
 - Do not submit proprietary or personal data to a remote provider unless your organization has approved that data flow.

@@ -3,11 +3,11 @@
 Bandit stops reporting shell-injection and SQL findings for several constructs that are
 still injectable, so a finding that disappeared is not enough for these rules. A list
 of dangerous shapes can never be complete, so these checks allow instead of
-forbid: shell repairs are left to a person, and a SQL repair may only bind.
+forbid: shell repairs are left to a person, and a SQL repair may change the query
+and the values bound to it, nothing else.
 """
 
 import ast
-from collections import Counter
 
 # A fixed program can still be a shell or an interpreter that runs its argument.
 _SHELL_RULES = frozenset({"B602", "B604", "B605", "B609"})
@@ -17,7 +17,15 @@ INJECTION_RULES = frozenset(
     {"B102", "B307", "B701", *(f"B{number}" for number in range(601, 610))}
 )
 _SQL_METHODS = frozenset({"execute", "executemany", "executescript"})
+# Keyword names under which drivers take the query and the values bound to it.
+_QUERY_KEYWORDS = ("query", "sql", "operation", "statement")
+_VALUE_KEYWORDS = frozenset({"params", "parameters"})
+_CONVERSIONS = frozenset({"str", "int", "float"})
 _DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+_ONLY_BINDING = "only binding parameters is verified automatically."
+_BEYOND_THE_QUERY = (
+    f"B608 candidate changes more than the query and its values; {_ONLY_BINDING}"
+)
 
 
 def rule_violation(
@@ -75,13 +83,6 @@ def _only_definition(tree: ast.Module, names: tuple[str, ...]) -> ast.AST | None
     return matches[0] if len(matches) == 1 else None
 
 
-def _without_body(tree: ast.Module, scope: ast.AST) -> str:
-    """The module with the scope's body blanked, to compare everything else."""
-    if isinstance(scope, _DEFINITIONS):
-        scope.body = [ast.Pass()]
-    return ast.dump(tree)
-
-
 # ------------------------------------------------------------------ names
 
 
@@ -126,90 +127,240 @@ def _only_binding(name: str, nodes: list[ast.AST]) -> ast.expr | None:
 # ------------------------------------------------------------------ B608
 
 
-def _is_static_query(call: ast.Call, nodes: list[ast.AST]) -> bool:
-    keywords = {item.arg: item.value for item in call.keywords}
-    if None in keywords:
-        return False
-    query = call.args[0] if call.args else keywords.get("query", keywords.get("sql"))
-    if query is None:
-        # A keyword this check does not know may be the query.
-        return not keywords
+def _walk_scope(scope: ast.AST) -> list[ast.AST]:
+    """The scope's nodes in source order, nested functions and classes left out."""
+    found: list[ast.AST] = []
+    pending = list(ast.iter_child_nodes(scope))[::-1]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, _DEFINITIONS):
+            continue
+        found.append(node)
+        pending.extend(list(ast.iter_child_nodes(node))[::-1])
+    return found
+
+
+def _sql_calls(nodes: list[ast.AST]) -> list[ast.Call]:
+    return [
+        node
+        for node in nodes
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in _SQL_METHODS
+    ]
+
+
+def _query_of(call: ast.Call) -> ast.expr | None:
+    if call.args:
+        return call.args[0]
+    keywords = (item for item in call.keywords if item.arg in _QUERY_KEYWORDS)
+    return next((item.value for item in keywords), None)
+
+
+def _is_static(query: ast.expr | None, nodes: list[ast.AST]) -> bool:
     if isinstance(query, ast.Name):
         query = _only_binding(query.id, nodes)
     return isinstance(query, ast.Constant) and isinstance(query.value, str)
 
 
-def _every_query_is_static(nodes: list[ast.AST]) -> bool:
-    return all(
-        _is_static_query(node, nodes)
-        for node in nodes
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr in _SQL_METHODS
-    )
+def _target(node: ast.AST) -> str | None:
+    """The single plain name an assignment statement writes, if that is all it does."""
+    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+        target: ast.expr = node.targets[0]
+    elif (
+        isinstance(node, ast.AugAssign)
+        or isinstance(node, ast.AnnAssign)
+        and node.value is not None
+    ):
+        target = node.target
+    else:
+        return None
+    return target.id if isinstance(target, ast.Name) else None
 
 
-def _reach(tree: ast.Module) -> Counter[tuple[str, str]]:
-    """What the code can reach: calls, attributes, imports and definitions.
+def _inert(node: ast.AST, known: set[str], conversions: frozenset[str]) -> bool:
+    """True when evaluating this can do nothing the original query did not do."""
+    if isinstance(node, ast.Constant) or ast.dump(node) in known:
+        return True
+    parts: list[ast.expr]
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        parts = node.elts
+    elif isinstance(node, ast.Dict):
+        if not all(isinstance(key, ast.Constant) for key in node.keys):
+            return False
+        parts = node.values
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+        parts = [node.left, node.right]
+    elif isinstance(node, ast.JoinedStr):
+        parts = node.values
+    elif isinstance(node, ast.FormattedValue):
+        parts = [node.value] + ([node.format_spec] if node.format_spec else [])
+    elif (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in conversions
+        and not node.keywords
+    ):
+        parts = node.args
+    else:
+        return False
+    return all(_inert(part, known, conversions) for part in parts)
 
-    Applying a decorator, a metaclass or a base class runs code with no call node,
-    so every definition counts together with those.
-    """
-    reach: Counter[tuple[str, str]] = Counter()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            reach["call", ast.dump(node.func)] += 1
-        elif isinstance(node, ast.Attribute):
-            reach["attribute", f"{ast.dump(node.value)}.{node.attr}"] += 1
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            reach["import", ast.dump(node)] += 1
-        elif isinstance(node, ast.Lambda):
-            reach["definition", ast.dump(node)] += 1
-        elif isinstance(node, _DEFINITIONS):
-            header: list[ast.AST] = [*node.decorator_list]
-            if isinstance(node, ast.ClassDef):
-                header += [*node.bases, *node.keywords]
-            dumped = ",".join(ast.dump(item) for item in header)
-            reach["definition", f"{type(node).__name__} {node.name} {dumped}"] += 1
-    return reach
+
+def _arguments_allowed(
+    call: ast.Call,
+    original: ast.Call,
+    known: set[str],
+    conversions: frozenset[str],
+) -> bool:
+    """A repaired call binds inert values to its query, and takes nothing new."""
+    query = _query_of(call)
+    if len(call.args) > 2:
+        return False
+    if not all(_inert(value, known, conversions) for value in call.args[1:]):
+        return False
+    before = {item.arg: ast.dump(item.value) for item in original.keywords}
+    for item in call.keywords:
+        if item.arg is None:
+            return False
+        if item.value is query:
+            allowed = item.arg in before
+        elif item.arg in _VALUE_KEYWORDS:
+            allowed = _inert(item.value, known, conversions)
+        else:
+            allowed = before.get(item.arg) == ast.dump(item.value)
+        if not allowed:
+            return False
+    return True
 
 
-def _rebinds_a_callee(original: ast.Module, patched: ast.Module) -> bool:
-    """True when the patch newly binds a name that the code calls."""
+def _drop_docstring(scope: ast.AST) -> None:
+    """A repair may reword the docstring, unless doctest would run the new one."""
+    if not isinstance(scope, (ast.Module, *_DEFINITIONS)) or not scope.body:
+        return
+    text = ast.get_docstring(scope, clean=False)
+    if text is not None and ">>>" not in text:
+        del scope.body[0]
 
-    def bound(tree: ast.Module) -> Counter[str]:
-        return Counter(
-            name for node in ast.walk(tree) if (name := _bound_name(node)) is not None
+
+class _DropAssignments(ast.NodeTransformer):
+    """Remove the statements that only feed the repaired call."""
+
+    def __init__(self, owned: set[str]) -> None:
+        self.owned = owned
+
+    def visit(self, node: ast.AST) -> ast.AST | None:
+        if isinstance(node, _DEFINITIONS):
+            return node
+        if _target(node) in self.owned:
+            return None
+        return self.generic_visit(node)
+
+
+def _uses(scope: ast.AST, owned: set[str]) -> bool:
+    return any(
+        (isinstance(node, ast.Name) and node.id in owned)
+        or (
+            isinstance(node, (ast.Global, ast.Nonlocal))
+            and not owned.isdisjoint(node.names)
         )
-
-    called = {
-        node.func.id
-        for node in ast.walk(patched)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-    }
-    return bool(called & set(bound(patched) - bound(original)))
+        for node in ast.walk(scope)
+    )
 
 
 def _b608_violation(
     original: ast.Module, patched: ast.Module, finding_line: int
 ) -> str | None:
-    before_reach, after_reach = _reach(original), _reach(patched)
-    if after_reach - before_reach or _rebinds_a_callee(original, patched):
-        return (
-            "B608 candidate adds a call, attribute access, import or definition; "
-            "only binding parameters is verified automatically."
-        )
     names = _enclosing(original, finding_line)
-    scope: ast.AST | None = patched
     before: ast.AST | None = original
+    scope: ast.AST | None = patched
     if names:
-        scope = _only_definition(patched, names)
         before = _only_definition(original, names)
-    if scope is None or before is None:
+        scope = _only_definition(patched, names)
+    if before is None or scope is None:
         return "B608 candidate removed, renamed or duplicated the finding's scope."
-    if not _every_query_is_static(list(ast.walk(scope))):
+
+    old_nodes, new_nodes = _walk_scope(before), _walk_scope(scope)
+    old_calls, new_calls = _sql_calls(old_nodes), _sql_calls(new_nodes)
+    if len(old_calls) != len(new_calls):
+        return f"B608 candidate adds or removes a query; {_ONLY_BINDING}"
+    old_all = list(ast.walk(before))
+    pairs = [
+        (old, new)
+        for old, new in zip(old_calls, new_calls, strict=True)
+        if _query_of(old) is not None and not _is_static(_query_of(old), old_all)
+    ]
+    owned = {
+        value.id
+        for pair in pairs
+        for call in pair
+        for value in (*call.args, *(item.value for item in call.keywords))
+        if isinstance(value, ast.Name)
+    }
+    old_feeds = [node for node in old_nodes if _target(node) in owned]
+    new_feeds = [node for node in new_nodes if _target(node) in owned]
+
+    changeable: list[ast.stmt | ast.expr] = [old for old, _ in pairs]
+    changeable += [node for node in old_feeds if isinstance(node, ast.stmt)]
+    if not any(
+        node.lineno <= finding_line <= (node.end_lineno or node.lineno)
+        for node in changeable
+    ):
+        return "B608 candidate does not repair a query on the flagged line."
+
+    roots: list[ast.expr] = [
+        value
+        for old, _ in pairs
+        for value in (*old.args, *(item.value for item in old.keywords))
+    ]
+    roots += [
+        node.value
+        for node in old_feeds
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and node.value
+    ]
+    known = {
+        ast.dump(part)
+        for root in roots
+        for part in ast.walk(root)
+        if isinstance(part, ast.expr)
+    }
+    # A name the repair assigns itself may be passed on; its value is checked below.
+    known |= {
+        ast.dump(ast.Name(id=name, ctx=ast.Load()))
+        for node in new_feeds
+        if (name := _target(node)) is not None
+    }
+    conversions = _CONVERSIONS - {_bound_name(node) for node in ast.walk(patched)}
+    annotations = {
+        ast.dump(node.annotation)
+        for node in old_feeds
+        if isinstance(node, ast.AnnAssign)
+    }
+    for node in new_feeds:
+        if (
+            isinstance(node, ast.AnnAssign)
+            and ast.dump(node.annotation) not in annotations
+        ):
+            return _BEYOND_THE_QUERY
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and (
+            node.value is None or not _inert(node.value, known, conversions)
+        ):
+            return _BEYOND_THE_QUERY
+    new_all = list(ast.walk(scope))
+    if not all(_is_static(_query_of(new), new_all) for _, new in pairs):
         return "B608 candidate still executes SQL that is not a static string."
-    # Blanking the bodies changes the trees, so this comparison comes last.
-    if names and _without_body(original, before) != _without_body(patched, scope):
-        return "B608 candidate changes code outside the finding's function."
+    if not all(_arguments_allowed(new, old, known, conversions) for old, new in pairs):
+        return _BEYOND_THE_QUERY
+
+    # Everything that may change is taken out; what is left must be identical.
+    for pair in pairs:
+        for call in pair:
+            call.args, call.keywords = [], []
+    for tree_scope in (before, scope):
+        _drop_docstring(tree_scope)
+        _DropAssignments(owned).generic_visit(tree_scope)
+        if _uses(tree_scope, owned):
+            return _BEYOND_THE_QUERY
+    if ast.dump(original) != ast.dump(patched):
+        return _BEYOND_THE_QUERY
     return None
