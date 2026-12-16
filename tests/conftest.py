@@ -6,6 +6,8 @@ import anthropic
 import github
 import pytest
 
+from omnipatch import config
+
 
 @pytest.fixture(autouse=True)
 def prevent_real_anthropic_client(
@@ -24,3 +26,13 @@ def prevent_real_anthropic_client(
         # Paired with the dynamically built urllib opener in agents/ollama_client.py.
         monkeypatch.setattr(urllib.request, "urlopen", forbidden_client)
         monkeypatch.setattr(urllib.request, "build_opener", forbidden_client)
+
+
+@pytest.fixture(autouse=True)
+def isolate_project_env_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test reads the developer's real checkout ``.env``, and none reports it.
+
+    It can hold live credentials, and a test run must not depend on it. A test that
+    exercises the default choice puts the real function back.
+    """
+    monkeypatch.setattr(config, "_default_env_file", lambda: None)

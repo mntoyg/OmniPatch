@@ -65,6 +65,18 @@ _CONCAT_ASSIGNMENT_RE = re.compile(
     rf"(?P<after>\))",
     re.DOTALL,
 )
+# The part alternatives overlap on runs of quotes, and a failed match above tries every
+# split of them, which grows exponentially with the number of triple quotes (OP-74).
+# Past the budget the pattern below is used instead: each part is atomic and a missing
+# ")" does not fail the match, so nothing backtracks and the literals read are redacted.
+_TRIPLE_QUOTE_BUDGET = 20
+_BOUNDED_CONCAT_ASSIGNMENT_RE = re.compile(
+    rf"(?P<lhs>(?P<name>{_IDENTIFIER})[ \t]*(?::[^=\r\n]+)?[ \t]*=[ \t]*)"
+    rf"(?P<before>\([ \t]*)"
+    rf"(?P<parts>(?:(?>{_STRING_PART_PATTERN})\s*+)++)"
+    rf"(?P<after>\)?)",
+    re.DOTALL,
+)
 _MAPPING_RE = re.compile(
     rf"{_QUOTED_KEY}" rf"(?P<separator>\s*:\s*){_PREFIX}{_QUOTE}{_STRING_VALUE}",
     re.DOTALL,
@@ -583,7 +595,13 @@ def redact(text: str) -> str:
     redacted = _MAPPING_RE.sub(_redact_mapping_value, redacted)
     redacted = _SUBSCRIPT_ASSIGNMENT_RE.sub(_redact_subscript_value, redacted)
     redacted = _COMPARISON_RE.sub(_redact_comparison_value, redacted)
-    redacted = _CONCAT_ASSIGNMENT_RE.sub(_redact_concatenation, redacted)
+    triple_quotes = redacted.count("'''") + redacted.count('"""')
+    concatenation = (
+        _CONCAT_ASSIGNMENT_RE
+        if triple_quotes <= _TRIPLE_QUOTE_BUDGET
+        else _BOUNDED_CONCAT_ASSIGNMENT_RE
+    )
+    redacted = concatenation.sub(_redact_concatenation, redacted)
     redacted = _ASSIGNMENT_RE.sub(_redact_assignment, redacted)
     redacted = _URL_CREDENTIAL_RE.sub(_redact_url_password, redacted)
     redacted = _SEQUENCE_PAIR_RE.sub(_redact_sequence_pair, redacted)

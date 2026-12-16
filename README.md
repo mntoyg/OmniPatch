@@ -54,7 +54,7 @@ Use `uv run omnipatch <command> --help` for command options. Start with a dispos
 
 ## Configuration and data flow
 
-Settings use the `OMNIPATCH_` environment-variable prefix and can also be loaded from a `.env` file in the process working directory. Keep `.env` files out of version control. Secret settings are represented as secret values internally; this does not replace host-level secret management.
+Settings use the `OMNIPATCH_` environment-variable prefix and can also be loaded from the `.env` file of the OmniPatch checkout. A `.env` in the working directory is ignored with a warning, so a scanned repository cannot configure the tool. Keep `.env` files out of version control. Secret settings are represented as secret values internally; this does not replace host-level secret management.
 
 The default provider is Anthropic. Model-backed commands send finding metadata and bounded, redacted source context to the selected model provider. Redaction reduces accidental disclosure but cannot guarantee that every secret or sensitive datum is identified. Do not process code you are not authorized to send to that provider. Anthropic requests leave the local machine and are subject to the provider's current terms and retention settings.
 
