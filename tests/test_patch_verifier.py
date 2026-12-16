@@ -116,7 +116,7 @@ def test_severity_policy_blocks_equal_or_higher_findings(
 ) -> None:
     """Only introduced findings below the target severity are tolerated."""
     target = make_finding(severity=target_severity)
-    introduced = make_finding("B602", severity=new_severity)
+    introduced = make_finding("B110", severity=new_severity)
     (tmp_path / "app.py").write_text(SOURCE, encoding="utf-8")
 
     result = verify_patch(
@@ -126,9 +126,9 @@ def test_severity_policy_blocks_equal_or_higher_findings(
     assert result.verified is expected_verified
     if new_severity.rank < target_severity.rank:
         assert result.error is None
-        assert result.introduced == ("B602 in app.py",)
+        assert result.introduced == ("B110 in app.py",)
     else:
-        assert result.error is not None and "B602 in app.py" in result.error
+        assert result.error is not None and "B110 in app.py" in result.error
         assert result.introduced == ()
 
 
@@ -138,7 +138,7 @@ def test_mixed_blocking_and_tolerated_findings_are_both_reported(
     """Blocking findings fail, while tolerated lower findings remain visible."""
     target = make_finding(severity=Severity.HIGH)
     low_one = make_finding("B404", severity=Severity.LOW)
-    low_two = make_finding("B603", severity=Severity.LOW)
+    low_two = make_finding("B405", severity=Severity.LOW)
     blocking = make_finding("B607", severity=Severity.HIGH)
     (tmp_path / "app.py").write_text(SOURCE, encoding="utf-8")
 
@@ -152,7 +152,7 @@ def test_mixed_blocking_and_tolerated_findings_are_both_reported(
 
     assert result.verified is False
     assert result.error is not None and "B607 in app.py" in result.error
-    assert result.introduced == ("B404 in app.py", "B603 in app.py")
+    assert result.introduced == ("B404 in app.py", "B405 in app.py")
 
 
 def test_strict_policy_fails_on_any_introduced_finding(tmp_path: Path) -> None:
@@ -188,7 +188,8 @@ def test_target_absent_from_baseline_still_fails(tmp_path: Path) -> None:
 
 def test_line_shift_does_not_count_as_new_finding(tmp_path: Path) -> None:
     """Existing rule/file pairs stay stable when their finding IDs shift."""
-    finding = make_finding("B608", line=11)
+    # A rule without its own repair limits: this test is about counting, not SQL.
+    finding = make_finding("B999", line=11)
     baseline = [finding, make_finding("B602", line=18)]
     after = [make_finding("B602", line=17)]
     (tmp_path / "app.py").write_text(SOURCE, encoding="utf-8")
@@ -358,3 +359,36 @@ def test_real_bandit_verifies_known_good_b608_patch() -> None:
         "B608",
         "B602",
     }
+
+
+@pytest.mark.parametrize(
+    "rule",
+    ["B102", "B307", "B701", *(f"B{number}" for number in range(601, 610))],
+)
+def test_a_new_injection_finding_blocks_below_the_target_severity(
+    tmp_path: Path, rule: str
+) -> None:
+    """The severity policy never tolerates an introduced injection rule."""
+    target = make_finding(severity=Severity.HIGH)
+    introduced = make_finding(rule, severity=Severity.LOW)
+    (tmp_path / "app.py").write_text(SOURCE, encoding="utf-8")
+
+    result = verify_patch(
+        make_patch(target), target, tmp_path, SequenceScanner([introduced]), [target]
+    )
+
+    assert result.verified is False
+    assert result.error is not None and f"{rule} in app.py" in result.error
+    assert result.introduced == ()
+
+
+def test_verify_rejects_source_changed_after_patch_validation(tmp_path: Path) -> None:
+    """Verification cannot certify a patch against a different source revision."""
+    finding = make_finding()
+    patch = validate_patch(DIFF, finding, "query = input()\nflag = False\n", "fake")
+    (tmp_path / "app.py").write_text("query = input()\nflag = True\n", encoding="utf-8")
+
+    result = verify_patch(patch, finding, tmp_path, SequenceScanner([]), [finding])
+
+    assert result.applied is False and result.verified is False
+    assert result.error == "Repository source changed after patch validation."

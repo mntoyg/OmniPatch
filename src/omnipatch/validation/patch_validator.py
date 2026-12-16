@@ -4,6 +4,8 @@ import ast
 import re
 from pathlib import PurePosixPath, PureWindowsPath
 
+from omnipatch.codebase.redaction import REDACTION_MARKER
+from omnipatch.codebase.source import source_sha256
 from omnipatch.errors import PatchGenerationError
 from omnipatch.models import Finding, Patch
 
@@ -144,7 +146,17 @@ def validate_patch(
         f"({finding.file.as_posix()}:{finding.line_start})",
         touched_files=(finding.file,),
         model=model,
+        source_sha256=source_sha256(original_source),
     )
+
+
+def _reject_placeholder(original_source: str, patched: str) -> None:
+    """The model only ever saw the placeholder, so it must not reach the source."""
+    if patched.count(REDACTION_MARKER) > original_source.count(REDACTION_MARKER):
+        raise PatchGenerationError(
+            "Patch would write a redaction placeholder over a value the model never "
+            "saw; keep that line unchanged or review the function manually."
+        )
 
 
 def materialize_patch_source(
@@ -189,4 +201,5 @@ def _validate_and_apply(
         raise PatchGenerationError(
             f"Patched Python is invalid at line {exc.lineno}: {exc.msg}"
         ) from exc
+    _reject_placeholder(original_source, patched)
     return diff, patched

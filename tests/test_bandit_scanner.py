@@ -263,7 +263,10 @@ def test_scan_uses_required_argument_vector(
         "-x",
         ",".join(f"*/{directory.strip('/')}/*" for directory in scanner._excluded_dirs),
     ]
-    assert captured["kwargs"] == {
+    kwargs = dict(cast(dict[str, object], captured["kwargs"]))
+    working_directory = Path(str(kwargs.pop("cwd"))).resolve()
+    assert working_directory not in (Path.cwd().resolve(), tmp_path.resolve())
+    assert kwargs == {
         "capture_output": True,
         "text": True,
         "check": False,

@@ -13,6 +13,19 @@ from omnipatch.validation.patch_validator import strip_fence
 _TRUNCATION_PREFIX = "# ... truncated by omnipatch:"
 
 
+def _import_only(line: str) -> str:
+    """The import named on a source line, without anything else the line carries."""
+    try:
+        statements = ast.parse(line).body
+    except SyntaxError:
+        return "(unparsable import line)"
+    return "; ".join(
+        ast.unparse(node)
+        for node in statements
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+    )
+
+
 def _import_lines(scope: str) -> Counter[str]:
     """Count import statements by their dedented, trimmed source lines."""
     # Line matching intentionally rejects reformatted parenthesized imports.
@@ -166,9 +179,14 @@ def rewrite_scope_to_diff(
     removed_imports = sorted(
         (_import_lines(original_scope) - _import_lines(cleaned_scope)).elements()
     )
+    # These reasons go back to the provider on retry, and the lines come from the
+    # real source, so only the parsed import is named: never a comment or a tail.
     changes = [
-        *(f"Added import statement {statement!r}" for statement in added_imports),
-        *(f"Removed import statement {statement!r}" for statement in removed_imports),
+        *(f"Added import statement {_import_only(item)!r}" for item in added_imports),
+        *(
+            f"Removed import statement {_import_only(item)!r}"
+            for item in removed_imports
+        ),
     ]
     if removed_imports:
         raise PatchGenerationError(

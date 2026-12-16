@@ -10,12 +10,14 @@ from typing import Protocol, cast
 from pydantic import SecretStr
 
 from omnipatch.codebase.redaction import redact
-from omnipatch.errors import VcsError
+from omnipatch.codebase.source import normalize_source_text, source_sha256
+from omnipatch.errors import PatchGenerationError, VcsError
 from omnipatch.models import Finding, PatchResult
 from omnipatch.reporting.pr_body import (
     pull_request_title,
     render_pull_request_body,
 )
+from omnipatch.validation.patch_validator import materialize_patch_source
 
 _PULL_CREATION_UNCERTAIN = (
     "GitHub draft PR creation outcome is unknown; inspect for an existing draft PR "
@@ -28,6 +30,11 @@ class GitHubContentLike(Protocol):
 
     path: str
     sha: str
+
+    @property
+    def decoded_content(self) -> bytes:
+        """The file's current bytes."""
+        ...
 
 
 class GitHubCommitLike(Protocol):
@@ -204,10 +211,29 @@ class GitHubPullRequestPublisher:
             content = repository.get_contents(finding.file.as_posix(), ref=branch)
             if isinstance(content, list):
                 raise VcsError(f"GitHub path is not a file: {finding.file.as_posix()}")
+            try:
+                remote_source = content.decoded_content.decode("utf-8")
+            except UnicodeDecodeError:
+                raise VcsError(
+                    "GitHub source cannot be compared with the verified source"
+                ) from None
+            remote_source = normalize_source_text(remote_source)
+            if source_sha256(remote_source) != result.patch.source_sha256:
+                raise VcsError("GitHub source changed since verification")
+            try:
+                verified_source = materialize_patch_source(
+                    result.patch.unified_diff, finding, remote_source
+                )
+            except PatchGenerationError:
+                raise VcsError(
+                    "Verified patch cannot be applied to the GitHub source"
+                ) from None
+            if normalize_source_text(patched_source) != verified_source:
+                raise VcsError("Published source does not match the verified patch")
             repository.update_file(
                 content.path,
                 commit_message,
-                patched_source,
+                verified_source,
                 content.sha,
                 branch=branch,
             )

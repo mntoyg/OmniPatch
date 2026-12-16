@@ -60,7 +60,9 @@ class FakeRepository:
         self.contents = (
             contents
             if contents is not None
-            else SimpleNamespace(path="app.py", sha="blob-sha")
+            else SimpleNamespace(
+                path="app.py", sha="blob-sha", decoded_content=ORIGINAL.encode()
+            )
         )
 
     def _fail(self, method: str) -> None:
@@ -504,6 +506,9 @@ def test_pull_request_body_contains_required_metadata_only() -> None:
         "re-scanned in isolation",
         "target finding is gone",
         "no new finding appeared",
+        "Proposed security fix for",
+        "nothing new at or above its severity",
+        "does not mean the code is free of injection",
         "human must review",
     ):
         assert expected in body
@@ -547,7 +552,7 @@ def test_b105_pull_request_discloses_required_environment_and_still_requires_ver
     publisher(repository).publish(
         result,
         finding,
-        "import os\nPASSWORD = os.environ['APP_PASSWORD']\n",
+        fixture()[2],
         required_environment=("APP_PASSWORD",),
     )
     pull_request = next(call for call in repository.calls if call[0] == "create_pull")
@@ -568,6 +573,7 @@ def test_pull_request_body_discloses_tolerated_lower_severity_findings() -> None
     assert "B603 in app.py" in body
     assert "severity trade-off" in body
     assert "no new finding appeared" not in body
+    assert "does not mean the code is free of injection" in body
 
 
 def test_pull_request_body_redacts_sentinels_in_finding_metadata() -> None:
@@ -610,8 +616,39 @@ def test_sql_paramstyle_pr_assumption_is_optional_and_explicit() -> None:
     publisher(repository).publish(
         result,
         finding,
-        "query = 'SELECT 1'\n",
+        fixture()[2],
         sql_paramstyle="qmark",
     )
     pull_request = next(call for call in repository.calls if call[0] == "create_pull")
     assert "SQL parameter style: `qmark`" in str(pull_request[2]["body"])
+
+
+@pytest.mark.parametrize(
+    "remote", [ORIGINAL + "UNPUBLISHED = 1\n", ""], ids=["edited", "emptied"]
+)
+def test_publish_refuses_a_remote_file_that_differs_from_the_verified_source(
+    remote: str,
+) -> None:
+    """A dirty or stale checkout must not overwrite the file on the base branch."""
+    finding, result, patched_source = fixture()
+    repository = FakeRepository(
+        contents=SimpleNamespace(
+            path="app.py", sha="blob-sha", decoded_content=remote.encode()
+        )
+    )
+
+    with pytest.raises(VcsError, match="changed since verification"):
+        publisher(repository).publish(result, finding, patched_source)
+
+    assert not any(call[0] == "update_file" for call in repository.calls)
+
+
+def test_publish_refuses_content_other_than_the_verified_patch() -> None:
+    """The published bytes are the ones the verifier judged."""
+    finding, result, patched_source = fixture()
+    repository = FakeRepository()
+
+    with pytest.raises(VcsError, match="does not match the verified patch"):
+        publisher(repository).publish(result, finding, patched_source + "X = 1\n")
+
+    assert not any(call[0] == "update_file" for call in repository.calls)
