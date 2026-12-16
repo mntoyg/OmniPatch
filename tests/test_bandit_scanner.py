@@ -253,7 +253,10 @@ def test_scan_uses_required_argument_vector(
     scanner = BanditScanner(command=command, timeout_seconds=7)
     monkeypatch.setattr(bandit_scanner.subprocess, "run", fake_run)
     assert scanner.scan(tmp_path / ".") == []
-    assert captured["args"] == [
+    args = cast(list[str], captured["args"])
+    assert args[-2] == "--ini"
+    assert not Path(args[-1]).resolve().is_relative_to(tmp_path.resolve())
+    assert args[:-2] == [
         *command,
         "-r",
         str(tmp_path.resolve()),
@@ -263,7 +266,10 @@ def test_scan_uses_required_argument_vector(
         "-x",
         ",".join(f"*/{directory.strip('/')}/*" for directory in scanner._excluded_dirs),
     ]
-    assert captured["kwargs"] == {
+    kwargs = dict(cast(dict[str, object], captured["kwargs"]))
+    working_directory = Path(str(kwargs.pop("cwd"))).resolve()
+    assert working_directory not in (Path.cwd().resolve(), tmp_path.resolve())
+    assert kwargs == {
         "capture_output": True,
         "text": True,
         "check": False,

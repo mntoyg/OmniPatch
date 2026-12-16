@@ -32,7 +32,18 @@ _B105_NAME = re.compile(
 _IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
 _PREFIX = r"(?P<prefix>(?i:br|rb|fr|rf|r|u|b|f)?)"
 _QUOTE = r"(?P<quote>'''|\"\"\"|'|\")"
-_STRING_VALUE = r"(?P<value>(?:\\.|(?!(?P=quote)).)*?)(?P=quote)"
+# A backslash is consumed only as the start of an escape. Letting it also match alone
+# made the alternatives overlap and backtrack exponentially. The second branch keeps
+# what that overlap caught: text whose only closing quote follows a backslash.
+_VALUE_CHAR = r"(?:\\.|(?!(?P=quote))[^\\])"
+_KEY_CHAR = r"(?:\\.|(?!(?P=key_quote))[^\\])"
+_STRING_VALUE = (
+    rf"(?P<value>{_VALUE_CHAR}*?(?=(?P=quote))|{_VALUE_CHAR}*\\(?=(?P=quote)))"
+    r"(?P=quote)"
+)
+_QUOTED_KEY = (
+    rf"(?P<key_quote>['\"])(?P<key>{_KEY_CHAR}*(?:\\(?=(?P=key_quote)))?)(?P=key_quote)"
+)
 _ASSIGNMENT_RE = re.compile(
     rf"(?P<lhs>(?P<name>{_IDENTIFIER})[ \t]*(?::[^=\r\n]+)?[ \t]*=[ \t]*)"
     rf"{_PREFIX}{_QUOTE}{_STRING_VALUE}",
@@ -41,9 +52,11 @@ _ASSIGNMENT_RE = re.compile(
 _STRING_LITERAL_RE = re.compile(rf"{_PREFIX}{_QUOTE}{_STRING_VALUE}", re.DOTALL)
 _STRING_PART_PATTERN = (
     r"(?:(?i:br|rb|fr|rf|r|u|b|f))?"
-    r"(?:'''(?:\\.|(?!(?:''')).)*?'''|"
-    r"\"\"\"(?:\\.|(?!(?:\"\"\")).)*?\"\"\"|"
-    r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\")"
+    r"(?:'''(?:\\.|(?!''')[^\\])*?'''|"
+    r"\"\"\"(?:\\.|(?!\"\"\")[^\\])*?\"\"\"|"
+    r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|"
+    r"'''(?:\\.|(?!''')[^\\])*\\'''|"
+    r"\"\"\"(?:\\.|(?!\"\"\")[^\\])*\\\"\"\")"
 )
 _CONCAT_ASSIGNMENT_RE = re.compile(
     rf"(?P<lhs>(?P<name>{_IDENTIFIER})[ \t]*(?::[^=\r\n]+)?[ \t]*=[ \t]*)"
@@ -53,8 +66,7 @@ _CONCAT_ASSIGNMENT_RE = re.compile(
     re.DOTALL,
 )
 _MAPPING_RE = re.compile(
-    rf"(?P<key_quote>['\"])(?P<key>(?:\\.|(?!(?P=key_quote)).)*)(?P=key_quote)"
-    rf"(?P<separator>\s*:\s*){_PREFIX}{_QUOTE}{_STRING_VALUE}",
+    rf"{_QUOTED_KEY}" rf"(?P<separator>\s*:\s*){_PREFIX}{_QUOTE}{_STRING_VALUE}",
     re.DOTALL,
 )
 _SUBSCRIPT_ASSIGNMENT_RE = re.compile(
@@ -88,8 +100,7 @@ _INLINE_SCHEME_RE = re.compile(
     r"(?P<secret>[^\s\"'`,;}]+)"
 )
 _SEQUENCE_PAIR_RE = re.compile(
-    rf"(?P<key_quote>['\"])(?P<key>(?:\\.|(?!(?P=key_quote)).)*)(?P=key_quote)"
-    rf"(?P<separator>\s*,\s*){_PREFIX}{_QUOTE}{_STRING_VALUE}",
+    rf"{_QUOTED_KEY}" rf"(?P<separator>\s*,\s*){_PREFIX}{_QUOTE}{_STRING_VALUE}",
     re.DOTALL,
 )
 _PEM_RE = re.compile(

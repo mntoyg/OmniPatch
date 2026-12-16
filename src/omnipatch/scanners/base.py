@@ -1,9 +1,16 @@
 """Scanner protocol contract."""
 
-from pathlib import Path
-from typing import Protocol
+from pathlib import Path, PurePosixPath
+from typing import Protocol, runtime_checkable
 
 from omnipatch.models import Finding
+
+
+@runtime_checkable
+class ReportsAnalyzedFiles(Protocol):
+    """A scanner that can say which files its last scan really analyzed."""
+
+    analyzed_files: frozenset[PurePosixPath]
 
 
 class Scanner(Protocol):

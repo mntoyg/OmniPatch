@@ -138,6 +138,7 @@ class Patch:
     explanation: str
     touched_files: tuple[PurePosixPath, ...]
     model: str
+    source_sha256: str | None = None
 
     def __post_init__(self) -> None:
         """Validate minimum patch contents."""

@@ -6,6 +6,7 @@ import re
 import stat
 import subprocess  # nosec B404  # Required to invoke Bandit through argv.
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import cast
@@ -14,7 +15,7 @@ from omnipatch.defaults import DEFAULT_SCAN_TIMEOUT_SECONDS, EXCLUDED_DIRS
 from omnipatch.errors import ScannerError
 from omnipatch.models import Finding, Severity, make_finding_id
 
-DEFAULT_COMMAND: tuple[str, ...] = (sys.executable, "-m", "bandit")
+DEFAULT_COMMAND: tuple[str, ...] = (sys.executable, "-P", "-m", "bandit")
 
 _SEVERITY_BY_BANDIT: Mapping[str, Severity] = {
     "LOW": Severity.LOW,
@@ -104,18 +105,21 @@ class BanditScanner:
         self._command = tuple(command)
         self._timeout_seconds = timeout_seconds
         self._excluded_dirs = tuple(excluded_dirs)
+        self.analyzed_files: frozenset[PurePosixPath] = frozenset()
 
     def is_available(self) -> bool:
         """True when the configured command's version check succeeds."""
         try:
             # argv is fixed by the adapter and is never interpreted by a shell.
-            result = subprocess.run(  # nosec B603  # argv prevents shell interpretation.
-                [*self._command, "--version"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=self._timeout_seconds,
-            )
+            with tempfile.TemporaryDirectory() as control_directory:
+                result = subprocess.run(  # nosec B603  # argv prevents shell interpretation.
+                    [*self._command, "--version"],
+                    cwd=control_directory,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=self._timeout_seconds,
+                )
         except (OSError, subprocess.SubprocessError, ValueError):
             return False
         return result.returncode == 0
@@ -224,6 +228,7 @@ class BanditScanner:
     def scan(self, repo_root: Path) -> list[Finding]:
         """Raise ScannerError on any scanner-level failure."""
         resolved_root = repo_root.resolve()
+        self.analyzed_files = frozenset()
         args = [
             *self._command,
             "-r",
@@ -240,13 +245,20 @@ class BanditScanner:
             args.extend(("-x", patterns))
         try:
             # argv is fixed by the adapter and is never interpreted by a shell.
-            completed = subprocess.run(  # nosec B603  # argv prevents shell interpretation.
-                args,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=self._timeout_seconds,
-            )
+            with tempfile.TemporaryDirectory() as control_directory:
+                # Bandit reads a .bandit file found in the tree it scans, which can
+                # switch rules off. Given an ini of ours, it does not look for one.
+                control_ini = Path(control_directory) / "bandit.ini"
+                control_ini.write_text("[bandit]\n", encoding="utf-8")
+                args.extend(("--ini", str(control_ini)))
+                completed = subprocess.run(  # nosec B603  # argv prevents shell interpretation.
+                    args,
+                    cwd=control_directory,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=self._timeout_seconds,
+                )
         except subprocess.TimeoutExpired as exc:
             raise ScannerError(
                 f"Bandit scan timed out after {self._timeout_seconds} seconds"
@@ -263,6 +275,7 @@ class BanditScanner:
         except json.JSONDecodeError as exc:
             raise ScannerError(f"Bandit returned malformed JSON: {exc}") from exc
         findings = _parse_report(report, resolved_root)
+        self.analyzed_files = _analyzed_files(report, resolved_root)
         excluded_parts = tuple(
             (directory, PurePosixPath(directory.replace("\\", "/")).parts)
             for directory in self._excluded_dirs
@@ -311,6 +324,32 @@ def _relative_posix(filename: str, repo_root: Path) -> PurePosixPath:
             f"Bandit reported a path outside the repository: {filename}"
         ) from exc
     return PurePosixPath(relative.as_posix())
+
+
+def _analyzed_files(report: object, repo_root: Path) -> frozenset[PurePosixPath]:
+    """Files Bandit measured and did not report an error for (report already parsed)."""
+    raw_report = cast(dict[str, object], report)
+    metrics = raw_report.get("metrics")
+    if not isinstance(metrics, dict):
+        return frozenset()
+    measured: set[PurePosixPath] = set()
+    for name in cast(dict[str, object], metrics):
+        if name == "_totals":
+            continue
+        try:
+            measured.add(_relative_posix(name, repo_root))
+        except ScannerError:
+            # A link that leaves the tree. Not analyzed here, so no verdict for it.
+            continue
+    failed = {
+        _relative_posix(str(error["filename"]), repo_root)
+        for error in cast(list[dict[str, object]], raw_report["errors"])
+    }
+    return frozenset(measured - failed)
+
+
+# Bandit quotes the literal itself in the issue text of all three.
+_CREDENTIAL_RULES = frozenset({"B105", "B106", "B107"})
 
 
 def _parse_report(report: object, repo_root: Path) -> list[Finding]:
@@ -390,8 +429,9 @@ def _parse_report(report: object, repo_root: Path) -> list[Finding]:
         more_info = result.get("more_info")
         if more_info is not None and not isinstance(more_info, str):
             raise ScannerError("Bandit JSON report contains invalid more_info")
-        message = "Hardcoded credential finding" if rule_id == "B105" else issue_text
-        if more_info is not None and rule_id != "B105":
+        quotes_secret = rule_id in _CREDENTIAL_RULES
+        message = "Hardcoded credential finding" if quotes_secret else issue_text
+        if more_info is not None and not quotes_secret:
             message = f"{message} ({more_info})"
         issue_cwe = result.get("issue_cwe")
         cwe: str | None = None
@@ -404,7 +444,7 @@ def _parse_report(report: object, repo_root: Path) -> list[Finding]:
             cwe = f"CWE-{cwe_id}"
         title = (
             "Hardcoded credential finding"
-            if rule_id == "B105"
+            if quotes_secret
             else re.split(r"(?<=[.!?])\s+", issue_text.strip(), maxsplit=1)[0][:120]
         )
         try:
