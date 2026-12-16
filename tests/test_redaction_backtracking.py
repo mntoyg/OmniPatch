@@ -47,3 +47,64 @@ def test_long_ambiguous_input_stays_bounded(tail: str) -> None:
     redact("x = (" + tail)
 
     assert time.perf_counter() - started < 5.0
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        'hint = "expected value = ("\n',
+        "# default was: mode = ('\n",
+        '"""Returns x = ("""\n',
+        "# token = ('\n",
+    ],
+    ids=["string", "comment", "docstring", "sensitive-fake-name"],
+)
+def test_an_earlier_opening_bracket_does_not_hide_a_later_secret(lead: str) -> None:
+    text = '"""Doc."""\n' * 11 + lead
+    text += 'password = ("ZZfirst-half" "ZZsecond-half")\n'
+
+    assert "ZZ" not in redact(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'password = ("""ZZ""")',
+        'password = ("ZZ", "ZZ")',
+        'password = (\n    "ZZ"  # first\n    "ZZ"\n)',
+        'password = ("ZZ" "ZZ"',
+        'password = (rb"""""", r"ZZ""")',
+    ],
+    ids=["one-triple", "tuple", "lines-and-comments", "cut-off", "quote-run"],
+)
+def test_every_literal_of_a_sensitive_bracket_is_redacted(text: str) -> None:
+    assert "ZZ" not in redact(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x = (" + "''''' ''  " * 20 + " ''" * 3000 + " z",
+        "password_of_a_rather_long_name = (" + "''''' ''  " * 2000 + " z",
+        "token = (" + "'' " * 20000 + '"""',
+        "token=('" * 4000,
+    ],
+    ids=["below-old-budget", "sensitive-name", "unterminated", "many-heads"],
+)
+def test_runs_of_quotes_stay_bounded(text: str) -> None:
+    started = time.perf_counter()
+    redact(text)
+
+    assert time.perf_counter() - started < 5.0
+
+
+def test_a_name_joined_between_literals_does_not_end_the_run() -> None:
+    result = redact('password = ("ZZ" + user.name + "ZZ")')
+
+    assert "ZZ" not in result and "user.name" in result
+
+
+def test_a_call_inside_the_bracket_keeps_its_argument() -> None:
+    text = 'password = (os.getenv("DB_PASSWORD_VARIABLE"))'
+
+    assert redact(text) == text

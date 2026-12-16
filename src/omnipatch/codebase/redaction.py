@@ -50,33 +50,15 @@ _ASSIGNMENT_RE = re.compile(
     re.DOTALL,
 )
 _STRING_LITERAL_RE = re.compile(rf"{_PREFIX}{_QUOTE}{_STRING_VALUE}", re.DOTALL)
-_STRING_PART_PATTERN = (
-    r"(?:(?i:br|rb|fr|rf|r|u|b|f))?"
-    r"(?:'''(?:\\.|(?!''')[^\\])*?'''|"
-    r"\"\"\"(?:\\.|(?!\"\"\")[^\\])*?\"\"\"|"
-    r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|"
-    r"'''(?:\\.|(?!''')[^\\])*\\'''|"
-    r"\"\"\"(?:\\.|(?!\"\"\")[^\\])*\\\"\"\")"
+# A parenthesized run of literals. Only its opening is found by a pattern; the
+# literals are then read one at a time, so nothing can backtrack across them.
+# Matching the whole run with one pattern was exponential (OP-74).
+_CONCAT_HEAD_RE = re.compile(
+    rf"(?P<name>{_IDENTIFIER})[ \t]*(?::[^=\r\n]+)?[ \t]*=[ \t]*\("
 )
-_CONCAT_ASSIGNMENT_RE = re.compile(
-    rf"(?P<lhs>(?P<name>{_IDENTIFIER})[ \t]*(?::[^=\r\n]+)?[ \t]*=[ \t]*)"
-    rf"(?P<before>\([ \t]*)"
-    rf"(?P<parts>(?:{_STRING_PART_PATTERN}\s*){{2,}})"
-    rf"(?P<after>\))",
-    re.DOTALL,
-)
-# The part alternatives overlap on runs of quotes, and a failed match above tries every
-# split of them, which grows exponentially with the number of triple quotes (OP-74).
-# Past the budget the pattern below is used instead: each part is atomic and a missing
-# ")" does not fail the match, so nothing backtracks and the literals read are redacted.
-_TRIPLE_QUOTE_BUDGET = 20
-_BOUNDED_CONCAT_ASSIGNMENT_RE = re.compile(
-    rf"(?P<lhs>(?P<name>{_IDENTIFIER})[ \t]*(?::[^=\r\n]+)?[ \t]*=[ \t]*)"
-    rf"(?P<before>\([ \t]*)"
-    rf"(?P<parts>(?:(?>{_STRING_PART_PATTERN})\s*+)++)"
-    rf"(?P<after>\)?)",
-    re.DOTALL,
-)
+# What may stand between two literals without ending the run, including a name that
+# is only being joined to them.
+_CONCAT_GAP_RE = re.compile(rf"(?:\s|#[^\r\n]*|[,+\\]|{_IDENTIFIER}(?=\s*[+,]))*+")
 _MAPPING_RE = re.compile(
     rf"{_QUOTED_KEY}" rf"(?P<separator>\s*:\s*){_PREFIX}{_QUOTE}{_STRING_VALUE}",
     re.DOTALL,
@@ -503,12 +485,38 @@ def _redact_comparison_value(match: re.Match[str]) -> str:
     return f"{match.group('name')}{match.group('operator')}{_redact_literal(match)}"
 
 
-def _redact_concatenation(match: re.Match[str]) -> str:
-    """Redact every literal in a sensitive parenthesized concatenation."""
-    if not _is_sensitive_name(match.group("name")):
-        return match.group()
-    parts = _STRING_LITERAL_RE.sub(_redact_literal, match.group("parts"))
-    return f"{match.group('lhs')}{match.group('before')}{parts}{match.group('after')}"
+def _redact_concatenations(text: str) -> str:
+    """Redact every literal in a sensitive parenthesized concatenation.
+
+    Every opening is read on its own, so one found inside a comment or a string cannot
+    swallow a real one that follows it.
+    """
+    values: list[tuple[int, int]] = []
+    for head in _CONCAT_HEAD_RE.finditer(text):
+        if not _is_sensitive_name(head.group("name")):
+            continue
+        position = head.end()
+        while True:
+            gap = _CONCAT_GAP_RE.match(text, position)
+            part = _STRING_LITERAL_RE.match(text, gap.end() if gap else position)
+            if part is None:
+                break
+            if REDACTION_MARKER not in part.group("value"):
+                values.append(part.span("value"))
+            position = part.end()
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(values):
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    pieces: list[str] = []
+    copied = 0
+    for start, end in merged:
+        newlines = "".join(re.findall(r"\r\n|\r|\n", text[start:end]))
+        pieces += [text[copied:start], REDACTION_MARKER, newlines]
+        copied = end
+    return "".join(pieces) + text[copied:]
 
 
 def _redact_url_password(match: re.Match[str]) -> str:
@@ -595,13 +603,7 @@ def redact(text: str) -> str:
     redacted = _MAPPING_RE.sub(_redact_mapping_value, redacted)
     redacted = _SUBSCRIPT_ASSIGNMENT_RE.sub(_redact_subscript_value, redacted)
     redacted = _COMPARISON_RE.sub(_redact_comparison_value, redacted)
-    triple_quotes = redacted.count("'''") + redacted.count('"""')
-    concatenation = (
-        _CONCAT_ASSIGNMENT_RE
-        if triple_quotes <= _TRIPLE_QUOTE_BUDGET
-        else _BOUNDED_CONCAT_ASSIGNMENT_RE
-    )
-    redacted = concatenation.sub(_redact_concatenation, redacted)
+    redacted = _redact_concatenations(redacted)
     redacted = _ASSIGNMENT_RE.sub(_redact_assignment, redacted)
     redacted = _URL_CREDENTIAL_RE.sub(_redact_url_password, redacted)
     redacted = _SEQUENCE_PAIR_RE.sub(_redact_sequence_pair, redacted)

@@ -192,8 +192,10 @@ def _report_ignored_working_directory_env(project_env: Path | None) -> None:
             return
     except OSError:
         return
+    # A directory name can hold newlines or terminal escapes.
+    shown = "".join(c if c.isprintable() else "?" for c in str(candidate))
     print(
-        f"warning: ignoring {candidate}: OmniPatch reads .env only from its own checkout, "
+        f"warning: ignoring {shown}: OmniPatch reads .env only from its own checkout, "
         "never from the working directory, so a scanned repository cannot supply "
         "configuration; set OMNIPATCH_* in the environment instead",
         file=sys.stderr,
