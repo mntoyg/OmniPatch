@@ -1,5 +1,6 @@
 """Bandit subprocess adapter."""
 
+import glob
 import json
 import os
 import re
@@ -23,6 +24,34 @@ _SEVERITY_BY_BANDIT: Mapping[str, Severity] = {
     "HIGH": Severity.HIGH,
     "UNDEFINED": Severity.LOW,
 }
+
+
+def _exclusion_argument(root: Path, directories: Sequence[str]) -> str:
+    """Build Bandit's ``-x`` value, anchored at the scanned ``root``.
+
+    Bandit matches each ``-x`` glob against the full path it walks, and the snapshot
+    lives under the system temporary directory, so the old unanchored ``*/<rule>/*`` also
+    matched a rule equal to any segment of that path (``Temp`` on Windows, ``tmp`` on
+    Linux) and dropped every finding. Each rule is now matched only below ``root``, at the
+    top level (``root/<rule>/*``) or at any depth (``root/*/<rule>/*``).
+
+    An empty exclusion list returns ``""``, which Bandit treats as "exclude
+    nothing"; omitting ``-x`` instead made Bandit apply its own default list as a
+    substring test (``.git`` matched ``.github``, ``CVS`` matched ``CVSnotes.py``).
+
+    The root is matched literally: glob metacharacters are escaped, and a comma, which
+    Bandit would split the list on and which cannot be escaped, becomes ``?`` (one any
+    character) so it still matches the same position.
+    """
+    if not directories:
+        return ""
+    anchor = glob.escape(str(root)).replace(",", "?")
+    patterns: list[str] = []
+    for directory in directories:
+        name = directory.strip("/")
+        patterns.append(f"{anchor}/{name}/*")
+        patterns.append(f"{anchor}/*/{name}/*")
+    return ",".join(patterns)
 
 
 def _excluded_at_any_depth(
@@ -237,12 +266,9 @@ class BanditScanner:
             "json",
             "-q",
         ]
-        if self._excluded_dirs:
-            # Bandit's -x glob is primary; post-filtering is a root-level backstop.
-            patterns = ",".join(
-                f"*/{directory.strip('/')}/*" for directory in self._excluded_dirs
-            )
-            args.extend(("-x", patterns))
+        # Bandit's -x glob is primary; post-filtering is a root-level backstop. Always
+        # passed, empty when there is no exclusion, so Bandit's own list never applies.
+        args.extend(("-x", _exclusion_argument(resolved_root, self._excluded_dirs)))
         try:
             # argv is fixed by the adapter and is never interpreted by a shell.
             with tempfile.TemporaryDirectory() as control_directory:
