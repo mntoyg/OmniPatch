@@ -213,7 +213,8 @@ class GitHubPullRequestPublisher:
                 raise VcsError(f"GitHub path is not a file: {finding.file.as_posix()}")
             try:
                 remote_source = content.decoded_content.decode("utf-8")
-            except UnicodeDecodeError:
+            except (AssertionError, UnicodeDecodeError):
+                # PyGithub asserts on a file too large to be returned inline.
                 raise VcsError(
                     "GitHub source cannot be compared with the verified source"
                 ) from None

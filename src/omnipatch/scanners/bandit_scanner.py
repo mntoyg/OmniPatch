@@ -246,6 +246,11 @@ class BanditScanner:
         try:
             # argv is fixed by the adapter and is never interpreted by a shell.
             with tempfile.TemporaryDirectory() as control_directory:
+                # Bandit reads a .bandit file found in the tree it scans, which can
+                # switch rules off. Given an ini of ours, it does not look for one.
+                control_ini = Path(control_directory) / "bandit.ini"
+                control_ini.write_text("[bandit]\n", encoding="utf-8")
+                args.extend(("--ini", str(control_ini)))
                 completed = subprocess.run(  # nosec B603  # argv prevents shell interpretation.
                     args,
                     cwd=control_directory,
@@ -327,11 +332,15 @@ def _analyzed_files(report: object, repo_root: Path) -> frozenset[PurePosixPath]
     metrics = raw_report.get("metrics")
     if not isinstance(metrics, dict):
         return frozenset()
-    measured = {
-        _relative_posix(name, repo_root)
-        for name in cast(dict[str, object], metrics)
-        if name != "_totals"
-    }
+    measured: set[PurePosixPath] = set()
+    for name in cast(dict[str, object], metrics):
+        if name == "_totals":
+            continue
+        try:
+            measured.add(_relative_posix(name, repo_root))
+        except ScannerError:
+            # A link that leaves the tree. Not analyzed here, so no verdict for it.
+            continue
     failed = {
         _relative_posix(str(error["filename"]), repo_root)
         for error in cast(list[dict[str, object]], raw_report["errors"])

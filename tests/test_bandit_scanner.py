@@ -253,7 +253,10 @@ def test_scan_uses_required_argument_vector(
     scanner = BanditScanner(command=command, timeout_seconds=7)
     monkeypatch.setattr(bandit_scanner.subprocess, "run", fake_run)
     assert scanner.scan(tmp_path / ".") == []
-    assert captured["args"] == [
+    args = cast(list[str], captured["args"])
+    assert args[-2] == "--ini"
+    assert not Path(args[-1]).resolve().is_relative_to(tmp_path.resolve())
+    assert args[:-2] == [
         *command,
         "-r",
         str(tmp_path.resolve()),

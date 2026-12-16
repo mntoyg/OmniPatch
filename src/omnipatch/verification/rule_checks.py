@@ -132,7 +132,8 @@ def _is_static_query(call: ast.Call, nodes: list[ast.AST]) -> bool:
         return False
     query = call.args[0] if call.args else keywords.get("query", keywords.get("sql"))
     if query is None:
-        return True
+        # A keyword this check does not know may be the query.
+        return not keywords
     if isinstance(query, ast.Name):
         query = _only_binding(query.id, nodes)
     return isinstance(query, ast.Constant) and isinstance(query.value, str)
@@ -149,7 +150,11 @@ def _every_query_is_static(nodes: list[ast.AST]) -> bool:
 
 
 def _reach(tree: ast.Module) -> Counter[tuple[str, str]]:
-    """What the code can reach: each call target, attribute access and import."""
+    """What the code can reach: calls, attributes, imports and definitions.
+
+    Applying a decorator, a metaclass or a base class runs code with no call node,
+    so every definition counts together with those.
+    """
     reach: Counter[tuple[str, str]] = Counter()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -158,6 +163,14 @@ def _reach(tree: ast.Module) -> Counter[tuple[str, str]]:
             reach["attribute", f"{ast.dump(node.value)}.{node.attr}"] += 1
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             reach["import", ast.dump(node)] += 1
+        elif isinstance(node, ast.Lambda):
+            reach["definition", ast.dump(node)] += 1
+        elif isinstance(node, _DEFINITIONS):
+            header: list[ast.AST] = [*node.decorator_list]
+            if isinstance(node, ast.ClassDef):
+                header += [*node.bases, *node.keywords]
+            dumped = ",".join(ast.dump(item) for item in header)
+            reach["definition", f"{type(node).__name__} {node.name} {dumped}"] += 1
     return reach
 
 
@@ -180,10 +193,11 @@ def _rebinds_a_callee(original: ast.Module, patched: ast.Module) -> bool:
 def _b608_violation(
     original: ast.Module, patched: ast.Module, finding_line: int
 ) -> str | None:
-    if _reach(patched) - _reach(original) or _rebinds_a_callee(original, patched):
+    before_reach, after_reach = _reach(original), _reach(patched)
+    if after_reach - before_reach or _rebinds_a_callee(original, patched):
         return (
-            "B608 candidate adds a call, attribute access or import; only binding "
-            "parameters is verified automatically."
+            "B608 candidate adds a call, attribute access, import or definition; "
+            "only binding parameters is verified automatically."
         )
     names = _enclosing(original, finding_line)
     scope: ast.AST | None = patched
