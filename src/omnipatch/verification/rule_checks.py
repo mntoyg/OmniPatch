@@ -290,13 +290,21 @@ def _b608_violation(
         for old, new in zip(old_calls, new_calls, strict=True)
         if _query_of(old) is not None and not _is_static(_query_of(old), old_all)
     ]
-    owned = {
+    # Only the statements that fed the original query may go. Passing some other
+    # existing name to the repaired call must not excuse dropping its assignments.
+    existing = {_bound_name(node) for node in ast.walk(original)} | {
+        node.id for node in ast.walk(original) if isinstance(node, ast.Name)
+    }
+    fed = {
+        query.id for old, _ in pairs if isinstance(query := _query_of(old), ast.Name)
+    }
+    passed = {
         value.id
-        for pair in pairs
-        for call in pair
-        for value in (*call.args, *(item.value for item in call.keywords))
+        for _, new in pairs
+        for value in (*new.args, *(item.value for item in new.keywords))
         if isinstance(value, ast.Name)
     }
+    owned = fed | {name for name in passed - existing if not name.startswith("__")}
     old_feeds = [node for node in old_nodes if _target(node) in owned]
     new_feeds = [node for node in new_nodes if _target(node) in owned]
 

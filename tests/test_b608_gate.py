@@ -165,3 +165,75 @@ def test_the_docstring_may_be_reworded_but_not_made_runnable(
     patched = HEAD + f"    {docstring}\n" + BOUND + TAIL
 
     assert (check(original, patched, 3) is None) is accepted
+
+
+GUARD = "    order_id = authorize(user, order_id)\n"
+BY_ID = '"SELECT * FROM o WHERE id = \'" + order_id + "\'"'
+BY_ID_STATIC = "'SELECT * FROM o WHERE id = ?'"
+
+
+def _orders(body: str) -> str:
+    return "def get(cur, user, order_id):\n" + body
+
+
+@pytest.mark.parametrize(
+    ("original", "patched"),
+    [
+        (
+            _orders(GUARD + f"    cur.execute({BY_ID})\n"),
+            _orders(f"    cur.execute({BY_ID_STATIC}, order_id)\n"),
+        ),
+        (
+            _orders(GUARD + f"    cur.execute({BY_ID})\n"),
+            _orders(f"    cur.execute({BY_ID_STATIC}, params=order_id)\n"),
+        ),
+        (
+            _orders(f"    ok = require_admin(user)\n    cur.execute({BY_ID})\n"),
+            _orders(f"    ok = {BY_ID_STATIC}\n    cur.execute(ok, (order_id,))\n"),
+        ),
+        (
+            _orders(
+                "    if user:\n        token = purge()\n        audit()\n"
+                f"    cur.execute({BY_ID})\n"
+            ),
+            _orders(
+                f"    token = {BY_ID_STATIC}\n    if user:\n        audit()\n"
+                "    cur.execute(token, (order_id,))\n"
+            ),
+        ),
+        (
+            (
+                'from db import cur, key\nAUTH = "on"\n'
+                'cur.execute("SELECT v FROM c WHERE k = \'" + key + "\'")\n'
+            ),
+            (
+                "from db import cur, key\n"
+                "AUTH = 'SELECT v FROM c WHERE k = ?'\ncur.execute(AUTH, (key,))\n"
+            ),
+        ),
+        (
+            _orders(f"    cur.execute({BY_ID})\n"),
+            _orders(
+                f"    __q__ = {BY_ID_STATIC}\n    cur.execute(__q__, (order_id,))\n"
+            ),
+        ),
+    ],
+    ids=[
+        "drop-authorization",
+        "drop-authorization-keyword",
+        "reuse-guard-variable",
+        "move-guarded-call",
+        "replace-module-setting",
+        "dunder-name",
+    ],
+)
+def test_an_existing_assignment_cannot_be_dropped_through_the_query_call(
+    original: str, patched: str
+) -> None:
+    line = next(
+        number
+        for number, text in enumerate(original.splitlines(), 1)
+        if "SELECT" in text
+    )
+
+    assert check(original, patched, line)
