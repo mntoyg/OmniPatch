@@ -1,6 +1,5 @@
 """Regression tests for public code-scanning alerts 2, 4, 5, 8, 11 and 13."""
 
-import ast
 import difflib
 import json
 import os
@@ -348,6 +347,12 @@ def test_the_faster_patterns_never_redact_less_than_the_old_ones() -> None:
         re.DOTALL,
     )
     pairs.append((old_mapping, redaction._MAPPING_RE, "value"))
+    old_concat = re.compile(
+        r"(?P<lhs>(?P<name>[A-Za-z_]\w*)[ \t]*=[ \t]*)(?P<before>\([ \t]*)"
+        rf"(?P<parts>(?:{_OLD_PARTS}\s*){{2,}})(?P<after>\))",
+        re.DOTALL,
+    )
+    pairs.append((old_concat, redaction._CONCAT_ASSIGNMENT_RE, "parts"))
     pieces = ["a", "b", "\\", "\\", '"', '"', "'", "\n", " ", ":", ")", '"""']
     heads = ["", "p = ", "p = (", '"k": ', 'p = "', "p = '", 'p = """']
     rng = random.Random(20261216)
@@ -356,42 +361,6 @@ def test_the_faster_patterns_never_redact_less_than_the_old_ones() -> None:
         for old, new, group in pairs:
             lost = _covered(old, group, text) - _covered(new, group, text)
             assert not lost, (old.pattern[:30], text)
-
-
-def test_reading_literals_one_at_a_time_hides_all_the_old_pattern_hid() -> None:
-    """On Python that parses, no secret the whole-run pattern hid may survive."""
-    old = re.compile(
-        r"(?P<lhs>(?P<name>[A-Za-z_]\w*)[ \t]*=[ \t]*)(?P<before>\([ \t]*)"
-        rf"(?P<parts>(?:{_OLD_PARTS}\s*){{2,}})(?P<after>\))",
-        re.DOTALL,
-    )
-
-    def hide(match: re.Match[str]) -> str:
-        parts = redaction._STRING_LITERAL_RE.sub(
-            redaction._redact_literal, match["parts"]
-        )
-        return match["lhs"] + match["before"] + parts + match["after"]
-
-    quotes = ["'", '"', "'''", '"""']
-    content = ["Z", "x", " ", "'", '"', "\\\\", "\\'", "#", ")", "(", "\n"]
-    rng = random.Random(74)
-    compared = 0
-    for _ in range(20000):
-        literals = []
-        for _ in range(rng.randrange(1, 4)):
-            quote = rng.choice(quotes)
-            body = "".join(rng.choices(content, k=rng.randrange(0, 6)))
-            literals.append(rng.choice(["", "r", "b", "rb"]) + quote + body + quote)
-        gap = rng.choice(["", " ", "\n ", "  # n\n "])
-        text = "password = (" + gap.join(literals) + ")\n"
-        try:
-            ast.parse(text)
-        except SyntaxError:
-            continue
-        compared += 1
-        new = redaction._redact_concatenations(text)
-        assert new.count("Z") <= old.sub(hide, text).count("Z"), text
-    assert compared > 1000
 
 
 @pytest.mark.parametrize("head", ["password = ", ""])

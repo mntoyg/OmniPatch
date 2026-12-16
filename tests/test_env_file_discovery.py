@@ -177,3 +177,18 @@ def test_a_repository_env_cannot_replace_the_scanner_end_to_end(
     assert result.exit_code == 0, result.stderr
     assert {item["file"] for item in json.loads(result.stdout)} == {"app.py"}
     assert "ignoring" in result.stderr
+
+
+def test_the_ignored_env_warning_cannot_carry_terminal_controls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hostile = tmp_path / ("evil" + chr(0x202E) + "gpj.dir")
+    write(hostile / ".env", "OMNIPATCH_SCANNER=stub\n")
+    monkeypatch.chdir(hostile)
+
+    config._report_ignored_working_directory_env(None)
+
+    err = capsys.readouterr().err
+    assert "warning: ignoring" in err and chr(0x202E) not in err
