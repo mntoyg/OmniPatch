@@ -485,6 +485,26 @@ def _redact_comparison_value(match: re.Match[str]) -> str:
     return f"{match.group('name')}{match.group('operator')}{_redact_literal(match)}"
 
 
+def _closing_quotes(text: str) -> dict[int, int]:
+    """Where each string literal closes on its line, keyed to where it opened."""
+    closers: dict[int, int] = {}
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        for literal in _STRING_LITERAL_RE.finditer(line):
+            closing = literal.end() - len(literal.group("quote"))
+            closers[offset + closing] = offset + literal.start()
+        offset += len(line)
+    return closers
+
+
+def _spills_over_a_line(part: re.Match[str]) -> bool:
+    """True for a one-quote literal with a bare newline, which Python does not allow."""
+    if len(part.group("quote")) != 1:
+        return False
+    unescaped = re.sub(r"\\(?:\r\n|.)", "", part.group("value"), flags=re.DOTALL)
+    return "\n" in unescaped or "\r" in unescaped
+
+
 def _redact_concatenations(text: str) -> str:
     """Redact every literal in a sensitive parenthesized concatenation.
 
@@ -492,6 +512,8 @@ def _redact_concatenations(text: str) -> str:
     swallow a real one that follows it.
     """
     values: list[tuple[int, int]] = []
+    closers = _closing_quotes(text)
+    seen: set[int] = set()
     for head in _CONCAT_HEAD_RE.finditer(text):
         if not _is_sensitive_name(head.group("name")):
             continue
@@ -499,9 +521,17 @@ def _redact_concatenations(text: str) -> str:
         while True:
             gap = _CONCAT_GAP_RE.match(text, position)
             part = _STRING_LITERAL_RE.match(text, gap.end() if gap else position)
-            if part is None:
+            # Stop at a literal another opening has read, at the quote that closes the
+            # string this opening sits in, and at anything that is not one literal.
+            if (
+                part is None
+                or part.start() in seen
+                or closers.get(part.start(), head.start()) < head.start()
+                or _spills_over_a_line(part)
+            ):
                 break
-            if REDACTION_MARKER not in part.group("value"):
+            seen.add(part.start())
+            if part.group("value").strip() != REDACTION_MARKER:
                 values.append(part.span("value"))
             position = part.end()
     merged: list[tuple[int, int]] = []
@@ -603,10 +633,10 @@ def redact(text: str) -> str:
     redacted = _MAPPING_RE.sub(_redact_mapping_value, redacted)
     redacted = _SUBSCRIPT_ASSIGNMENT_RE.sub(_redact_subscript_value, redacted)
     redacted = _COMPARISON_RE.sub(_redact_comparison_value, redacted)
-    redacted = _redact_concatenations(redacted)
     redacted = _ASSIGNMENT_RE.sub(_redact_assignment, redacted)
     redacted = _URL_CREDENTIAL_RE.sub(_redact_url_password, redacted)
     redacted = _SEQUENCE_PAIR_RE.sub(_redact_sequence_pair, redacted)
+    redacted = _redact_concatenations(redacted)
     redacted = _STRING_LITERAL_RE.sub(_redact_embedded_literal, redacted)
     for pattern in _SHAPE_PATTERNS:
         redacted = pattern.sub(REDACTION_MARKER, redacted)

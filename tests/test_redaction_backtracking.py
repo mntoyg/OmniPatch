@@ -108,3 +108,41 @@ def test_a_call_inside_the_bracket_keeps_its_argument() -> None:
     text = 'password = (os.getenv("DB_PASSWORD_VARIABLE"))'
 
     assert redact(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'hint = "token = ("\npassword = "ZZsecret-value"\n',
+        'c("token = (", password="ZZsecret-value")\n',
+        'hint = "token = ("\npassword = """ZZsecret-value"""\n',
+        '"""Doc: token = ("""\nconnect(password="ZZsecret-value")\n',
+        "# auth = (\nurl = 'Server=x;PWD=ZZsecret-value'\n",
+        "note = 'api_key = ('\nsettings['password'] = 'ZZsecret-value'\n",
+    ],
+    ids=["assignment", "same-line", "triple", "keyword", "pwd", "subscript"],
+)
+def test_an_opening_inside_a_string_or_comment_hides_nothing_else(text: str) -> None:
+    assert "ZZ" not in redact(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'sql = "SELECT * FROM s WHERE token = (" + user_input + ")"\n',
+        'log("auth=(")\nos.system(cmd)\nlog(")")\n',
+    ],
+    ids=["sql", "call"],
+)
+def test_code_after_a_quoted_opening_stays_visible(text: str) -> None:
+    result = redact(text)
+
+    assert "user_input" in result or "os.system(cmd)" in result
+
+
+@pytest.mark.parametrize("line", ['# token = (\n"a",\n', "# token = (\n"])
+def test_many_openings_stay_linear(line: str) -> None:
+    started = time.perf_counter()
+    redact(line * 4000)
+
+    assert time.perf_counter() - started < 2.0
