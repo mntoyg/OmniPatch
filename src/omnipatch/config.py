@@ -2,7 +2,8 @@
 
 import os
 import re
-from pathlib import PurePosixPath
+import sys
+from pathlib import Path, PurePosixPath
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -58,10 +59,15 @@ def validate_local_ollama_endpoint(endpoint: str) -> str:
 
 
 class Settings(BaseSettings):
-    """Application settings loaded from environment and .env."""
+    """Application settings loaded from the environment and an explicit env file.
+
+    ``env_file`` is deliberately unset: pydantic would resolve a relative ``.env`` against
+    the working directory, which is the scanned repository whenever the operator runs
+    ``omnipatch scan --repo .`` inside it. ``load_settings`` chooses the file.
+    """
 
     model_config = SettingsConfigDict(
-        env_prefix="OMNIPATCH_", env_file=".env", extra="forbid"
+        env_prefix="OMNIPATCH_", env_file=None, extra="forbid"
     )
 
     github_token: SecretStr | None = None
@@ -150,8 +156,69 @@ class Settings(BaseSettings):
         return self.llm_api_key.get_secret_value()
 
 
-def load_settings(env_file: str | None = ".env") -> Settings:
-    """Build Settings, translating any validation failure into ConfigError."""
+class _DefaultEnvFile:
+    """Sentinel: the caller did not choose an env file."""
+
+
+_DEFAULT_ENV_FILE = _DefaultEnvFile()
+
+
+def _project_env_file(root: Path | None = None) -> Path | None:
+    """Return the ``.env`` beside this checkout's ``pyproject.toml``, or None.
+
+    The location comes from where OmniPatch is installed, never from the working
+    directory. An installed package has no ``pyproject.toml`` two levels above this module,
+    so it reads no file and relies on the environment.
+    """
+    checkout = root if root is not None else Path(__file__).resolve().parents[2]
+    candidate = checkout / ".env"
+    if (checkout / "pyproject.toml").is_file() and candidate.is_file():
+        return candidate
+    return None
+
+
+def _report_ignored_working_directory_env(project_env: Path | None) -> None:
+    """Name a ``.env`` in the working directory that is not read, without echoing it.
+
+    A silent drop would repeat the OP-1 failure class (A09), and a value from the ignored
+    file must never reach the terminal. An unreadable working directory is skipped: the
+    file is not read either way, so the report is only an aid.
+    """
+    try:
+        candidate = Path.cwd() / ".env"
+        if not candidate.is_file():
+            return
+        if project_env is not None and os.path.samefile(candidate, project_env):
+            return
+    except OSError:
+        return
+    # A directory name can hold newlines or terminal escapes.
+    shown = "".join(c if c.isprintable() else "?" for c in str(candidate))
+    print(
+        f"warning: ignoring {shown}: OmniPatch reads .env only from its own checkout, "
+        "never from the working directory, so a scanned repository cannot supply "
+        "configuration; set OMNIPATCH_* in the environment instead",
+        file=sys.stderr,
+    )
+
+
+def _default_env_file() -> str | None:
+    """Choose the env file when the caller did not: the checkout's, never the cwd's."""
+    project_env = _project_env_file()
+    _report_ignored_working_directory_env(project_env)
+    return str(project_env) if project_env is not None else None
+
+
+def load_settings(
+    env_file: str | None | _DefaultEnvFile = _DEFAULT_ENV_FILE,
+) -> Settings:
+    """Build Settings, translating any validation failure into ConfigError.
+
+    ``env_file=None`` reads no file; a string names the file; leaving it out reads the
+    checkout's own ``.env`` if there is one and reports a different ``.env`` found
+    in the working directory instead of reading it.
+    """
+    chosen = _default_env_file() if isinstance(env_file, _DefaultEnvFile) else env_file
     prefix = Settings.model_config.get("env_prefix", "")
     known_env = {f"{prefix}{name.upper()}" for name in Settings.model_fields}
     unknown_env = sorted(
@@ -163,7 +230,7 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         )
     try:
         return Settings(  # type: ignore[call-arg]  # _env_file is a runtime kwarg BaseSettings does not declare
-            _env_file=env_file
+            _env_file=chosen
         )
     except ValidationError as exc:
         # Pydantic errors can echo submitted values; configuration may contain
