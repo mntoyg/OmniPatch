@@ -310,3 +310,19 @@ def test_a_quote_used_as_fill_keeps_the_text_python() -> None:
     hidden = redact('password = str(f"{d["k"]:\'^10}")\n')
 
     assert hidden == f'password = str(f"{REDACTION_MARKER}")\n'
+
+
+def test_a_comment_in_a_field_is_not_read_as_code() -> None:
+    source = (
+        'a = f"""{x  # see (\n}"""\npassword = str("Zq9vLm2XkT")\n'
+        'b = f"""{y  # done)}\n}"""\n'
+    )
+
+    assert "Zq9vLm2XkT" not in redact(source)
+
+
+def test_a_field_that_python_rejects_still_hides_what_follows() -> None:
+    """A `#` that opens no comment must not carry the f-string over later lines."""
+    source = 'a = f"""{x#"""\npassword = str("Zq9vLm2XkT")\n}"""\n'
+
+    assert "Zq9vLm2XkT" not in redact(source)
