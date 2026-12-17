@@ -20,6 +20,7 @@ from omnipatch.codebase.literal_matching import (
     find_url_credentials,
     substitute,
 )
+from omnipatch.codebase.named_values import hide_named_values
 from omnipatch.codebase.second_reading import Trace, hide_exposed_lines
 from omnipatch.errors import PatchGenerationError
 
@@ -91,8 +92,7 @@ def _redact_assignment(match: Found) -> str:
     """Replace a sensitive-name literal while retaining its quote style."""
     if REDACTION_MARKER in match.group("value"):
         return match.group()
-    name = match.group("name")
-    if not _is_sensitive_name(name) and not _B105_NAME.search(name):
+    if not _names_a_credential(match.group("name")):
         return match.group()
     return f"{match.group('lhs')}{_redact_literal(match)}"
 
@@ -105,6 +105,11 @@ def _is_sensitive_name(name: str) -> bool:
         sensitive in folded or re.sub(r"[^a-z0-9]", "", sensitive) in normalized
         for sensitive in _SENSITIVE_NAMES
     )
+
+
+def _names_a_credential(name: str) -> bool:
+    """Match a name under either the fragment list or Bandit's B105 spelling."""
+    return _is_sensitive_name(name) or _B105_NAME.search(name) is not None
 
 
 def _sensitive_return_ranges(
@@ -552,6 +557,13 @@ def _apply_passes(text: str) -> Trace:
     return trace
 
 
+def _redact_by_passes(text: str, trace: Trace) -> str:
+    """The passes' result, with each line they still expose replaced whole."""
+    return hide_exposed_lines(text, trace, _apply_passes)
+
+
 def redact(text: str) -> str:
     """Replace credential-shaped values in source text."""
-    return hide_exposed_lines(text, _apply_passes(text), _apply_passes)
+    trace = _apply_passes(text)
+    shown = _redact_by_passes(text, trace)
+    return hide_named_values(text, trace, shown, _names_a_credential)

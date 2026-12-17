@@ -215,9 +215,15 @@ def _assert_frozen_passes(text: str, expected: str) -> int:
 
     Returns how many lines it turned.
     """
-    assert redaction._apply_passes(text).text == expected, repr(text)
+    trace = redaction._apply_passes(text)
+    assert trace.text == expected, repr(text)
     before = expected.split("\n")
-    after = redact(text).split("\n")
+    passes_result = redaction._redact_by_passes(text, trace)
+    marker = redaction.REDACTION_MARKER
+    shown = iter("".join(passes_result.replace(marker, "\0").split()))
+    final = "".join(redact(text).replace(marker, "\0").split())
+    assert all(c == "\0" or c in shown for c in final), repr(text)
+    after = passes_result.split("\n")
     if len(before) != len(after):
         assert {line.rstrip("\r") for line in after} <= {
             "",

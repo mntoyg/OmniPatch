@@ -46,8 +46,14 @@ def test_unpaired_quote_does_not_expose_a_later_literal(source: str) -> None:
 
 def assert_only_hides_more(source: str) -> None:
     """Each line is what the passes alone give, or the bare marker."""
-    before = redaction._apply_passes(source).text.split("\n")
-    after = redact(source).split("\n")
+    trace = redaction._apply_passes(source)
+    before = trace.text.split("\n")
+    passes_result = redaction._redact_by_passes(source, trace)
+    marker = redaction.REDACTION_MARKER
+    shown = iter("".join(passes_result.replace(marker, "\0").split()))
+    final = "".join(redact(source).replace(marker, "\0").split())
+    assert all(c == "\0" or c in shown for c in final), repr(source)
+    after = passes_result.split("\n")
     if len(before) != len(after):
         assert {line.rstrip("\r") for line in after} <= {
             "",

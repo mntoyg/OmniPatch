@@ -114,6 +114,12 @@ class Trace:
             self.text = "".join(pieces) + self.text[copied:]
             self._origins = origins + current[copied:]
 
+    def origins(self) -> list[int | None]:
+        """Say which character of the first text each character of this one is."""
+        if self._origins is None:
+            return list(range(self._length))
+        return self._origins
+
     def hidden(self) -> set[int]:
         """Positions of the first text that are no longer in this one."""
         if self._origins is None:
@@ -125,7 +131,7 @@ class Trace:
 # is never closed runs to the end of its line, or of the text if it is triple-quoted.
 # Known limit: a 3.12 f-string that nests its own quote is read as two literals.
 _ESCAPE = r"\\(?:\r\n|.)"
-_TOKEN = re.compile(
+TOKEN = re.compile(
     r"(?P<comment>#[^\r\n]*)"
     rf"|(?P<triple>'''|\"\"\")(?P<long>(?:{_ESCAPE}|(?!(?P=triple)).)*?)"
     r"(?:(?P=triple)|\Z)"
@@ -161,9 +167,9 @@ def _hidden_by_a_reading(
     around it. The second is each literal and comment alone, for what is hidden
     because of its own contents. The flag says a reading could not be followed.
     """
-    reading = passes(_TOKEN.sub(_only_real_quotes, text))
+    reading = passes(TOKEN.sub(_only_real_quotes, text))
     hidden, lost = reading.hidden(), reading.lost
-    for token in _TOKEN.finditer(text):
+    for token in TOKEN.finditer(text):
         offset = token.start()
         reading = passes(token.group())
         hidden.update(offset + at for at in reading.hidden())
