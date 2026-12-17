@@ -8,13 +8,14 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import pytest
 
 from omnipatch.agents import llm_agent
-from omnipatch.codebase import redaction
+from omnipatch.codebase import literal_matching, redaction
 from omnipatch.codebase.ast_tools import extract_context
 from omnipatch.errors import PatchGenerationError
 from omnipatch.models import CodeContext, Finding, PatchResult, Severity
@@ -316,9 +317,11 @@ _OLD_PARTS = (
 )
 
 
-def _covered(pattern: "re.Pattern[str]", group: str, text: str) -> set[int]:
+def _covered(find: Callable[[str], Iterable[Any]], group: str, text: str) -> set[int]:
     return {
-        index for match in pattern.finditer(text) for index in range(*match.span(group))
+        index
+        for match in find(text)
+        for index in range(match.start(group), match.end(group))
     }
 
 
@@ -335,10 +338,14 @@ def test_the_faster_patterns_never_redact_less_than_the_old_ones() -> None:
                 + _OLD_VALUE,
                 re.DOTALL,
             ),
-            redaction._STRING_LITERAL_RE,
+            literal_matching.find_literals,
             "value",
         ),
-        (re.compile(head + _OLD_VALUE, re.DOTALL), redaction._ASSIGNMENT_RE, "value"),
+        (
+            re.compile(head + _OLD_VALUE, re.DOTALL),
+            literal_matching.find_assignments,
+            "value",
+        ),
     ]
     old_mapping = re.compile(
         r"(?P<key_quote>['\"])(?P<key>(?:\\.|(?!(?P=key_quote)).)*)(?P=key_quote)"
@@ -346,20 +353,20 @@ def test_the_faster_patterns_never_redact_less_than_the_old_ones() -> None:
         r"(?P<quote>'''|\"\"\"|'|\")" + _OLD_VALUE,
         re.DOTALL,
     )
-    pairs.append((old_mapping, redaction._MAPPING_RE, "value"))
+    pairs.append((old_mapping, literal_matching.find_mappings, "value"))
     old_concat = re.compile(
         r"(?P<lhs>(?P<name>[A-Za-z_]\w*)[ \t]*=[ \t]*)(?P<before>\([ \t]*)"
         rf"(?P<parts>(?:{_OLD_PARTS}\s*){{2,}})(?P<after>\))",
         re.DOTALL,
     )
-    pairs.append((old_concat, redaction._CONCAT_ASSIGNMENT_RE, "parts"))
+    pairs.append((old_concat, literal_matching.find_concatenations, "parts"))
     pieces = ["a", "b", "\\", "\\", '"', '"', "'", "\n", " ", ":", ")", '"""']
     heads = ["", "p = ", "p = (", '"k": ', 'p = "', "p = '", 'p = """']
     rng = random.Random(20261216)
     for _ in range(60000):
         text = rng.choice(heads) + "".join(rng.choices(pieces, k=rng.randrange(1, 12)))
         for old, new, group in pairs:
-            lost = _covered(old, group, text) - _covered(new, group, text)
+            lost = _covered(old.finditer, group, text) - _covered(new, group, text)
             assert not lost, (old.pattern[:30], text)
 
 
