@@ -6,6 +6,21 @@ import re
 import textwrap
 import tokenize
 
+from omnipatch.codebase.literal_matching import (
+    Found,
+    find_assignments,
+    find_comparisons,
+    find_concatenations,
+    find_inline_key_end,
+    find_literals,
+    find_mappings,
+    find_pem_blocks,
+    find_sequence_pairs,
+    find_subscripts,
+    find_url_credentials,
+    substitute,
+)
+from omnipatch.codebase.second_reading import Trace, hide_exposed_lines
 from omnipatch.errors import PatchGenerationError
 
 REDACTION_MARKER = "<redacted by omnipatch>"
@@ -29,61 +44,7 @@ _SENSITIVE_NAMES = (
 _B105_NAME = re.compile(
     r"(?i)(?:^|_)(?:pas+wo?r?d|pass(?:phrase)?|pwd|token|secrete?)(?:_|$)"
 )
-_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
-_PREFIX = r"(?P<prefix>(?i:br|rb|fr|rf|r|u|b|f)?)"
-_QUOTE = r"(?P<quote>'''|\"\"\"|'|\")"
-# A backslash is consumed only as the start of an escape. Letting it also match alone
-# made the alternatives overlap and backtrack exponentially. The second branch keeps
-# what that overlap caught: text whose only closing quote follows a backslash.
-_VALUE_CHAR = r"(?:\\.|(?!(?P=quote))[^\\])"
-_KEY_CHAR = r"(?:\\.|(?!(?P=key_quote))[^\\])"
-_STRING_VALUE = (
-    rf"(?P<value>{_VALUE_CHAR}*?(?=(?P=quote))|{_VALUE_CHAR}*\\(?=(?P=quote)))"
-    r"(?P=quote)"
-)
-_QUOTED_KEY = (
-    rf"(?P<key_quote>['\"])(?P<key>{_KEY_CHAR}*(?:\\(?=(?P=key_quote)))?)(?P=key_quote)"
-)
-_ASSIGNMENT_RE = re.compile(
-    rf"(?P<lhs>(?P<name>{_IDENTIFIER})[ \t]*(?::[^=\r\n]+)?[ \t]*=[ \t]*)"
-    rf"{_PREFIX}{_QUOTE}{_STRING_VALUE}",
-    re.DOTALL,
-)
-_STRING_LITERAL_RE = re.compile(rf"{_PREFIX}{_QUOTE}{_STRING_VALUE}", re.DOTALL)
-_STRING_PART_PATTERN = (
-    r"(?:(?i:br|rb|fr|rf|r|u|b|f))?"
-    r"(?:'''(?:\\.|(?!''')[^\\])*?'''|"
-    r"\"\"\"(?:\\.|(?!\"\"\")[^\\])*?\"\"\"|"
-    r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|"
-    r"'''(?:\\.|(?!''')[^\\])*\\'''|"
-    r"\"\"\"(?:\\.|(?!\"\"\")[^\\])*\\\"\"\")"
-)
-_CONCAT_ASSIGNMENT_RE = re.compile(
-    rf"(?P<lhs>(?P<name>{_IDENTIFIER})[ \t]*(?::[^=\r\n]+)?[ \t]*=[ \t]*)"
-    rf"(?P<before>\([ \t]*)"
-    rf"(?P<parts>(?:{_STRING_PART_PATTERN}\s*){{2,}})"
-    rf"(?P<after>\))",
-    re.DOTALL,
-)
-_MAPPING_RE = re.compile(
-    rf"{_QUOTED_KEY}" rf"(?P<separator>\s*:\s*){_PREFIX}{_QUOTE}{_STRING_VALUE}",
-    re.DOTALL,
-)
-_SUBSCRIPT_ASSIGNMENT_RE = re.compile(
-    rf"(?P<target>{_IDENTIFIER})\[\s*(?P<key_quote>['\"])(?P<key>.*?)"
-    rf"(?P=key_quote)\s*\](?P<separator>\s*=\s*){_PREFIX}{_QUOTE}{_STRING_VALUE}",
-    re.DOTALL,
-)
-_COMPARISON_RE = re.compile(
-    rf"(?P<name>{_IDENTIFIER})(?P<operator>\s*(?:==|!=)\s*)"
-    rf"{_PREFIX}{_QUOTE}{_STRING_VALUE}",
-    re.DOTALL,
-)
-_URL_CREDENTIAL_RE = re.compile(
-    r"(?P<prefix>[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:)"
-    r"(?P<password>[^@/\s?#]+)(?P<suffix>@)"
-)
-# OP-28. This pattern matches a sensitive key and its separator and **nothing else**.
+# OP-28. The inline search finds a sensitive key and its separator and **nothing else**.
 # It deliberately has no value group: the previous one ended the value at a negated
 # character class, and every character in that class was a point where redaction
 # stopped. RT-0004 measured the consequence — with a terminator inside the value a
@@ -91,21 +52,10 @@ _URL_CREDENTIAL_RE = re.compile(
 # all, so the whole credential survived. The value's extent is now the string token's
 # own boundary, which `_redact_embedded_literal` holds.
 _LEADING_SCHEME_RE = re.compile(r"(?i)^(bearer|basic|token)(\s+)")
-_INLINE_SENSITIVE_KEY_RE = re.compile(
-    rf"(?i)(?P<key>[A-Za-z0-9_.-]*(?:{'|'.join(map(re.escape, _SENSITIVE_NAMES))})"
-    r"[A-Za-z0-9_.-]*)(?P<sep>\s*[:=]\s*)"
-)
+_SENSITIVE_NAME_RE = re.compile(f"(?i){'|'.join(map(re.escape, _SENSITIVE_NAMES))}")
 _INLINE_SCHEME_RE = re.compile(
     r"(?i)(?P<scheme>\b(?:bearer|basic|token))(?P<space>\s+)"
     r"(?P<secret>[^\s\"'`,;}]+)"
-)
-_SEQUENCE_PAIR_RE = re.compile(
-    rf"{_QUOTED_KEY}" rf"(?P<separator>\s*,\s*){_PREFIX}{_QUOTE}{_STRING_VALUE}",
-    re.DOTALL,
-)
-_PEM_RE = re.compile(
-    r"(?ms)^[^\r\n]*-----BEGIN [^\r\n]*PRIVATE KEY-----[^\r\n]*"
-    r"(?:\r?\n|$).*?^[^\r\n]*-----END [^\r\n]*-----[^\r\n]*(?=\r?$)"
 )
 _SHAPE_PATTERNS = tuple(
     re.compile(pattern)
@@ -119,7 +69,7 @@ _SHAPE_PATTERNS = tuple(
 )
 
 
-def _redact_pem(match: re.Match[str]) -> str:
+def _redact_pem(match: Found) -> str:
     """Replace PEM block lines individually and preserve line endings."""
     lines = match.group().splitlines(keepends=True)
     return "".join(
@@ -137,7 +87,7 @@ def _redact_pem(match: re.Match[str]) -> str:
     )
 
 
-def _redact_assignment(match: re.Match[str]) -> str:
+def _redact_assignment(match: Found) -> str:
     """Replace a sensitive-name literal while retaining its quote style."""
     if REDACTION_MARKER in match.group("value"):
         return match.group()
@@ -452,7 +402,7 @@ def redact_b105_literal(source: str, finding_line: int) -> str:
     return source
 
 
-def _redact_literal(match: re.Match[str]) -> str:
+def _redact_literal(match: Found) -> str:
     """Replace a captured string literal and preserve its syntax and newlines."""
     if REDACTION_MARKER in match.group("value"):
         return match.group()
@@ -463,7 +413,7 @@ def _redact_literal(match: re.Match[str]) -> str:
     )
 
 
-def _redact_mapping_value(match: re.Match[str]) -> str:
+def _redact_mapping_value(match: Found) -> str:
     """Redact a literal value whose quoted mapping key is sensitive."""
     if not _is_sensitive_name(match.group("key")):
         return match.group()
@@ -474,28 +424,29 @@ def _redact_mapping_value(match: re.Match[str]) -> str:
     )
 
 
-def _redact_subscript_value(match: re.Match[str]) -> str:
+def _redact_subscript_value(match: Found) -> str:
     """Redact a literal assigned through a sensitive subscript key."""
     if not _is_sensitive_name(match.group("key")):
         return match.group()
-    return (
-        f"{match.group('target')}[{match.group('key_quote')}{match.group('key')}"
-        f"{match.group('key_quote')}]{match.group('separator')}{_redact_literal(match)}"
-    )
+    # OP-75. The text up to the value is kept as written: rebuilding it dropped the
+    # spaces and line breaks inside the brackets.
+    lhs = match.string[match.start() : match.end("separator")]
+    return f"{lhs}{_redact_literal(match)}"
 
 
-def _redact_comparison_value(match: re.Match[str]) -> str:
+def _redact_comparison_value(match: Found) -> str:
     """Redact a literal compared against a sensitive identifier."""
     if not _is_sensitive_name(match.group("name")):
         return match.group()
     return f"{match.group('name')}{match.group('operator')}{_redact_literal(match)}"
 
 
-def _redact_concatenation(match: re.Match[str]) -> str:
+def _redact_concatenation(match: Found) -> str:
     """Redact every literal in a sensitive parenthesized concatenation."""
     if not _is_sensitive_name(match.group("name")):
         return match.group()
-    parts = _STRING_LITERAL_RE.sub(_redact_literal, match.group("parts"))
+    found = match.group("parts")
+    parts = substitute(found, find_literals(found), _redact_literal)
     return f"{match.group('lhs')}{match.group('before')}{parts}{match.group('after')}"
 
 
@@ -506,7 +457,7 @@ def _redact_url_password(match: re.Match[str]) -> str:
     return f"{match.group('prefix')}{REDACTION_MARKER}{match.group('suffix')}"
 
 
-def _redact_sequence_pair(match: re.Match[str]) -> str:
+def _redact_sequence_pair(match: Found) -> str:
     """Redact the value literal paired with a sensitive string key."""
     if not _is_sensitive_name(match.group("key")):
         return match.group()
@@ -514,7 +465,7 @@ def _redact_sequence_pair(match: re.Match[str]) -> str:
     return f"{prefix}{_redact_literal(match)}"
 
 
-def _token_contents_parse(match: re.Match[str], candidate: str) -> bool:
+def _token_contents_parse(match: Found, candidate: str) -> bool:
     """Report whether one string token still parses with candidate contents.
 
     OP-28. This is the only check needed to keep a replacement safe inside an
@@ -532,7 +483,7 @@ def _token_contents_parse(match: re.Match[str], candidate: str) -> bool:
     return True
 
 
-def _redact_embedded_literal(match: re.Match[str]) -> str:
+def _redact_embedded_literal(match: Found) -> str:
     """Redact credential assignments and schemes inside literal text.
 
     OP-28. On a sensitive key inside a string literal, the credential's extent is the
@@ -552,42 +503,55 @@ def _redact_embedded_literal(match: re.Match[str]) -> str:
         lambda item: f"{item.group('scheme')}{item.group('space')}{REDACTION_MARKER}",
         original,
     )
-    hit = _INLINE_SENSITIVE_KEY_RE.search(value)
-    if hit is not None and hit.end() < len(value):
+    key_end = find_inline_key_end(value, _SENSITIVE_NAME_RE)
+    if key_end is not None and key_end < len(value):
         # Keep the line span: a truncated triple-quoted scope must still occupy the
         # same number of lines, or `snippet_line_start` plus the snippet's length no
         # longer describes the region it came from.
-        removed = value[hit.end() :]
+        removed = value[key_end:]
         # Keep a leading HTTP scheme word, as the previous inline replacement
         # did: the model needs to know a header is Bearer or Basic, and the
         # scheme is not the secret. What follows it is still cut to the token end.
         scheme = _LEADING_SCHEME_RE.match(removed)
         kept = f"{scheme.group(1)}{scheme.group(2)}" if scheme is not None else ""
-        tail = kept + REDACTION_MARKER + "\n" * removed.count("\n")
-        bounded = value[: hit.end()] + tail
+        tail = kept + REDACTION_MARKER + "\n" * removed[len(kept) :].count("\n")
+        bounded = value[:key_end] + tail
         if _token_contents_parse(match, bounded):
             value = bounded
         else:
             # Cutting inside a replacement field or a format spec would leave its
             # braces unbalanced. Replacing the whole contents cannot: nothing of the
             # original structure is left to dangle.
-            value = tail
+            value = "\n" * value[:key_end].count("\n") + tail
     if value == original:
         return match.group()
     return f"{match.group('prefix')}{match.group('quote')}{value}{match.group('quote')}"
 
 
+def _apply_passes(text: str) -> Trace:
+    """Run the pattern passes once, keeping track of what they remove."""
+    trace = Trace(text, REDACTION_MARKER)
+    trace.replace(find_pem_blocks(trace.text), _redact_pem)
+    # Each pass reads what the one before it wrote, so the order is part of the policy.
+    for find, replace in (
+        (find_mappings, _redact_mapping_value),
+        (find_subscripts, _redact_subscript_value),
+        (find_comparisons, _redact_comparison_value),
+        (find_concatenations, _redact_concatenation),
+        (find_assignments, _redact_assignment),
+    ):
+        trace.replace(find(trace.text), replace)
+    trace.replace(find_url_credentials(trace.text), _redact_url_password)
+    for find, replace in (
+        (find_sequence_pairs, _redact_sequence_pair),
+        (find_literals, _redact_embedded_literal),
+    ):
+        trace.replace(find(trace.text), replace)
+    for pattern in _SHAPE_PATTERNS:
+        trace.replace(pattern.finditer(trace.text), lambda _: REDACTION_MARKER)
+    return trace
+
+
 def redact(text: str) -> str:
     """Replace credential-shaped values in source text."""
-    redacted = _PEM_RE.sub(_redact_pem, text)
-    redacted = _MAPPING_RE.sub(_redact_mapping_value, redacted)
-    redacted = _SUBSCRIPT_ASSIGNMENT_RE.sub(_redact_subscript_value, redacted)
-    redacted = _COMPARISON_RE.sub(_redact_comparison_value, redacted)
-    redacted = _CONCAT_ASSIGNMENT_RE.sub(_redact_concatenation, redacted)
-    redacted = _ASSIGNMENT_RE.sub(_redact_assignment, redacted)
-    redacted = _URL_CREDENTIAL_RE.sub(_redact_url_password, redacted)
-    redacted = _SEQUENCE_PAIR_RE.sub(_redact_sequence_pair, redacted)
-    redacted = _STRING_LITERAL_RE.sub(_redact_embedded_literal, redacted)
-    for pattern in _SHAPE_PATTERNS:
-        redacted = pattern.sub(REDACTION_MARKER, redacted)
-    return redacted
+    return hide_exposed_lines(text, _apply_passes(text), _apply_passes)

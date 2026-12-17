@@ -1,8 +1,7 @@
 """Guards for any change to how concatenated literals are redacted.
 
 Each text below was left unredacted by an attempted fix for exponential
-backtracking, while the current patterns hide it. The backtracking itself is
-still open and is recorded here as a strict xfail.
+backtracking (OP-74), while the patterns of that time hid it.
 """
 
 import time
@@ -42,7 +41,6 @@ def test_a_secret_near_a_quoted_opening_is_redacted(text: str) -> None:
     assert "ZZ" not in redact(text)
 
 
-@pytest.mark.xfail(strict=True, reason="redaction backtracks exponentially")
 def test_ambiguous_triple_quotes_are_redacted_in_bounded_time() -> None:
     text = "# x = (" + "'''\\'''" * 26 + " z"
 
