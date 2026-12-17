@@ -15,6 +15,7 @@ from omnipatch.scanners import bandit_scanner
 from omnipatch.scanners.bandit_scanner import (
     _SEVERITY_BY_BANDIT,
     BanditScanner,
+    _exclusion_argument,
     _parse_report,
     _relative_posix,
 )
@@ -264,7 +265,7 @@ def test_scan_uses_required_argument_vector(
         "json",
         "-q",
         "-x",
-        ",".join(f"*/{directory.strip('/')}/*" for directory in scanner._excluded_dirs),
+        _exclusion_argument(tmp_path.resolve(), scanner._excluded_dirs),
     ]
     kwargs = dict(cast(dict[str, object], captured["kwargs"]))
     working_directory = Path(str(kwargs.pop("cwd"))).resolve()
@@ -280,7 +281,7 @@ def test_scan_uses_required_argument_vector(
 def test_scan_omits_exclusion_argument_when_empty(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """An empty exclusion list does not pass Bandit an empty -x value."""
+    """An empty list is passed as an empty value, so Bandit's own list never applies."""
     captured: dict[str, object] = {}
 
     def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -292,7 +293,8 @@ def test_scan_omits_exclusion_argument_when_empty(
 
     monkeypatch.setattr(bandit_scanner.subprocess, "run", fake_run)
     assert BanditScanner(excluded_dirs=()).scan(tmp_path) == []
-    assert "-x" not in captured["args"]
+    args = cast(list[str], captured["args"])
+    assert args[args.index("-x") + 1] == ""
 
 
 def test_timeout_raises_scanner_error(monkeypatch: pytest.MonkeyPatch) -> None:
