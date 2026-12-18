@@ -56,6 +56,7 @@ _KEY_LIMIT = 200
 _PREFIX = re.compile(r"(?i)(?<![\w])(?:br|rb|fr|rf|[rbuf])\Z")
 # What may stand between a literal and the code that follows it.
 _GAP = re.compile(r"(?:\s|#[^\r\n]*|\\(?:\r\n|\r|\n))*")
+_LINE_END = re.compile(r"[\r\n]")
 _BREAK = re.compile(r"\\?(?:\r\n|\r|\n)")
 # Where one file or hunk of a unified diff ends and the next begins.
 _DIFF_HEADER = re.compile(
@@ -98,6 +99,9 @@ class _Scan:
     def __init__(self, text: str) -> None:
         self.text = text
         self.budget = 2 * len(text)
+        # A field held a comment. That is Python 3.12, and in other text skipping
+        # it leads to the wrong end.
+        self.unconfirmed = False
 
     def end(self, at: int, quote: str, formatted: bool, level: int = 0) -> int | None:
         """Return where the closing quote of the literal starting at `at` begins.
@@ -133,6 +137,14 @@ class _Scan:
                     fields.append([0, False])
                 elif character == "}":
                     fields.pop()
+            elif character == "#":
+                # A comment inside a field: its brackets and quotes are not code.
+                self.unconfirmed = True
+                stop = _LINE_END.search(text, at)
+                skipped = (len(text) if stop is None else stop.start()) - at
+                self.budget -= skipped
+                at += skipped
+                continue
             elif character in "'\"":
                 inner = (
                     character * 3 if text.startswith(character * 3, at) else character
@@ -167,6 +179,17 @@ def _parses(text: str) -> bool:
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             return False
     return True
+
+
+def _is_fstring(literal: str) -> bool:
+    """Report whether the text is one f-string as this Python reads it."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            tree = ast.parse(literal, mode="eval")
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return False
+    return isinstance(tree.body, ast.JoinedStr)
 
 
 def _value_literals(
@@ -273,8 +296,12 @@ def _value_literals(
         formatted = prefix is not None and "f" in prefix.group().lower()
         quote = text[token.start() : start]
         if formatted:
+            scan.unconfirmed = False
             close = scan.end(start, quote, True)
-            if close is None:
+            opening = token.start() if prefix is None else prefix.start()
+            if close is None or (
+                scan.unconfirmed and not _is_fstring(text[opening : close + len(quote)])
+            ):
                 unsure = True
             else:
                 end, after = close, close + len(quote)
