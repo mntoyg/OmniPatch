@@ -308,7 +308,11 @@ def test_a_rewrite_that_repeats_its_prefix_keeps_both_copies_visible() -> None:
 
 
 def test_every_visible_character_is_traced_to_one_like_it() -> None:
-    """Only markers and line breaks may be new; anything else is source text."""
+    """Only markers and line breaks may be new; anything else is source text.
+
+    A backslash that ends a line counts as part of the break: a one-line quote keeps a
+    line only with a continuation.
+    """
     marker = redaction.REDACTION_MARKER
     pieces = ["password", "token", "x", " ", "=", "==", ":", ",", "'", '"', "'''"]
     pieces += ["#", "[", "]", "{", "}", "(", ")", "\n", "pwd=", "Bearer ", marker]
@@ -329,6 +333,12 @@ def test_every_visible_character_is_traced_to_one_like_it() -> None:
             zip(trace.text, trace._origins, strict=True)
         ):
             if origin is None:
-                assert at in in_marker or character in "\r\n", repr(source)
+                continuation = character == "\\" and trace.text[at + 1 : at + 2] in (
+                    "\r",
+                    "\n",
+                )
+                assert at in in_marker or character in "\r\n" or continuation, repr(
+                    source
+                )
             else:
                 assert source[origin] == character, repr(source)
