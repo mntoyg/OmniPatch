@@ -28,6 +28,14 @@ class _Match(Protocol):
 _Found = TypeVar("_Found", bound=_Match)
 
 
+_CONTINUATION = re.compile(r"\\?(?:\r\n|\r|\n)")
+
+
+def _continues(text: str, at: int) -> bool:
+    """Report whether the character is a backslash that ends its line."""
+    return text[at] == "\\" and text[at + 1 : at + 2] in ("\r", "\n")
+
+
 def _sources(before: str, after: str, marker: str) -> list[int | None] | None:
     """Say which character of `before` each character of `after` is, if any.
 
@@ -45,9 +53,9 @@ def _sources(before: str, after: str, marker: str) -> list[int | None] | None:
         return [*range(repeated), *range(len(before))]
     kept = [at for at, character in enumerate(before) if character not in "\r\n"]
     text = "".join(before[at] for at in kept)
-    pieces = [
-        piece.replace("\r", "").replace("\n", "") for piece in after.split(marker)
-    ]
+    # A backslash that ends a line is part of its break: a one-line quote keeps a line
+    # only that way, so a replacement may add one where the text had none.
+    pieces = [_CONTINUATION.sub("", piece) for piece in after.split(marker)]
     places: list[int | None] = []
     position = 0
     for index, piece in enumerate(pieces):
@@ -69,7 +77,10 @@ def _sources(before: str, after: str, marker: str) -> list[int | None] | None:
         places += kept[found : found + len(piece)]
         position = found + len(piece)
     placed = iter(places)
-    return [None if character in "\r\n" else next(placed) for character in after]
+    return [
+        None if character in "\r\n" or _continues(after, at) else next(placed)
+        for at, character in enumerate(after)
+    ]
 
 
 class Trace:

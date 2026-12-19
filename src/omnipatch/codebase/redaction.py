@@ -411,11 +411,12 @@ def _redact_literal(match: Found) -> str:
     """Replace a captured string literal and preserve its syntax and newlines."""
     if REDACTION_MARKER in match.group("value"):
         return match.group()
+    quote = match.group("quote")
     newlines = re.findall(r"\r\n|\r|\n", match.group("value"))
-    return (
-        f"{match.group('prefix')}{match.group('quote')}"
-        f"{REDACTION_MARKER}{''.join(newlines)}{match.group('quote')}"
-    )
+    if len(quote) == 1:
+        # A one-line quote cannot hold a raw line break; a continuation keeps the line.
+        newlines = ["\\" + item for item in newlines]
+    return f"{match.group('prefix')}{quote}{REDACTION_MARKER}{''.join(newlines)}{quote}"
 
 
 def _redact_mapping_value(match: Found) -> str:
@@ -519,7 +520,8 @@ def _redact_embedded_literal(match: Found) -> str:
         # scheme is not the secret. What follows it is still cut to the token end.
         scheme = _LEADING_SCHEME_RE.match(removed)
         kept = f"{scheme.group(1)}{scheme.group(2)}" if scheme is not None else ""
-        tail = kept + REDACTION_MARKER + "\n" * removed[len(kept) :].count("\n")
+        break_ = "\\\n" if len(match.group("quote")) == 1 else "\n"
+        tail = kept + REDACTION_MARKER + break_ * removed[len(kept) :].count("\n")
         bounded = value[:key_end] + tail
         if _token_contents_parse(match, bounded):
             value = bounded
@@ -527,7 +529,7 @@ def _redact_embedded_literal(match: Found) -> str:
             # Cutting inside a replacement field or a format spec would leave its
             # braces unbalanced. Replacing the whole contents cannot: nothing of the
             # original structure is left to dangle.
-            value = "\n" * value[:key_end].count("\n") + tail
+            value = break_ * value[:key_end].count("\n") + tail
     if value == original:
         return match.group()
     return f"{match.group('prefix')}{match.group('quote')}{value}{match.group('quote')}"
