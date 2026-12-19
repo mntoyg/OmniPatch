@@ -8,8 +8,6 @@ EXCLUDED_DIRS: tuple[str, ...] = (
     "node_modules",
     "__pycache__",
     ".tox",
-    "dist",
-    "build",
 )
 DEFAULT_SCAN_TIMEOUT_SECONDS = 120
 DEFAULT_CONTEXT_MAX_LINES = 120

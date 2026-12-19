@@ -100,19 +100,14 @@ def test_a_whole_credential_never_survives_into_the_model_snippet(
     assert WHOLE_CREDENTIAL not in context.snippet
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="OP-30 / RT-0006 open: a default exclusion name matching a project's own package drops its findings in silence",
-)
-def test_a_default_exclusion_name_at_depth_is_reported_like_any_other(
+def test_an_explicit_build_exclusion_at_depth_is_reported_like_any_other(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A default name matching a project's own package must not vanish in silence.
+    """An exclusion named `build` or `dist` must stay visible to the operator.
 
-    `_report_scope` suppresses every exclusion whose name is in `EXCLUDED_DIRS`, so a
-    project whose own package is `build` or `dist` at depth loses real findings with
-    nothing on stderr, while the identical tree reported under the spelling
-    `src/build` does produce a warning.
+    `build` and `dist` are no longer default exclusions, because they may hold a
+    project's own source. When the operator excludes one, the omitted Python files are
+    reported as for any other rule.
     """
     own_package = tmp_path / "src" / "build"
     own_package.mkdir(parents=True)
